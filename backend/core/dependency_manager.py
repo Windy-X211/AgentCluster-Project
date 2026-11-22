@@ -3,13 +3,23 @@
 支持的依赖类型：
   1. Python pip 包   → 自动 pip install（缺失时安装）
   2. Node.js/npm 包  → 自动 npm install（插件/技能目录下有 package.json 时）
-  3. 外部应用        → 打印下载提示（不自动下载，只给 URL）
+  3. 文件型资产      → assets：下载 / 校验 / 解压 / 执行自举脚本（见 asset_installer）
+  4. 外部应用        → 打印下载提示（不自动下载，只给 URL）
 
 manifest.yaml 扩展示例（插件用）：
   dependencies:
     pip:
       - "requests>=2.28.0"
       - "Pillow>=9.0.0"
+    assets:
+      - id: "electron_runtime"
+        kind: "zip"
+        url: "https://github.com/.../releases/download/assets-v1/electron_runtime-win32-x64.zip"
+        sha256: "…"
+        size: 104857600
+        target: "electron_runtime"
+        marker: "electron_runtime/Hime Display.exe"
+        optional: false
     external:
       - name: "Everything Search"
         url: "https://www.voidtools.com/"
@@ -34,6 +44,11 @@ from __future__ import annotations
 import importlib, importlib.util, os, re, subprocess, sys, threading, json
 from pathlib import Path
 from typing import Any
+
+try:                     # 常规路径：backend 在 sys.path 上，按包导入
+    from core import asset_installer
+except ImportError:      # 兼容被单独当作顶层模块 import 的场景
+    import asset_installer  # type: ignore
 
 
 # ==============================================================
@@ -342,14 +357,21 @@ def parse_dependencies(raw: Any) -> dict:
       dependencies:
         pip: ["requests", "Pillow>=9"]
         npm: true                    # 等价于检查目录下 package.json
+        assets:                      # 文件型依赖（二进制运行时 / 私有 venv / 模型权重）
+          - id: "electron_runtime"
+            kind: "zip"
+            url: "https://…"
+            sha256: "…"
+            marker: "electron_runtime/Hime Display.exe"
+            optional: false
         external:
           - name: Everything Search
             url: https://www.voidtools.com/
             description: 文件搜索工具
 
-    返回: {"pip": [...], "npm": bool, "external": [...]}
+    返回: {"pip": [...], "npm": bool, "assets": [...], "external": [...]}
     """
-    result: dict[str, Any] = {"pip": [], "npm": False, "external": []}
+    result: dict[str, Any] = {"pip": [], "npm": False, "assets": [], "external": []}
 
     if raw is None:
         return result
@@ -373,6 +395,9 @@ def parse_dependencies(raw: Any) -> dict:
         ):
             result["npm"] = True
 
+        assets_raw = raw.get("assets") or raw.get("files") or raw.get("packages")
+        result["assets"] = asset_installer.parse_assets(assets_raw)
+
         external = raw.get("external") or raw.get("apps") or raw.get("binaries")
         if isinstance(external, list):
             for item in external:
@@ -388,23 +413,56 @@ def parse_dependencies(raw: Any) -> dict:
     return result
 
 
+def check_dependencies(deps: dict, source_dir: Path) -> dict:
+    """**零开销**依赖体检：只读 manifest 声明 + stat 文件，不起子进程、不联网。
+
+    给"启动/热重载/列表页"用（不能在这里 pip show，否则每个插件多几秒）。
+    pip 的具体安装状态由 ensure_dependencies(blocking=True) 负责。
+    """
+    assets = deps.get("assets") or []
+    checked = asset_installer.check_assets(assets, source_dir) if assets else []
+    missing_required = [a for a in checked if a["status"] != "ok" and not a.get("optional")]
+    return {
+        "pip_checked": list(deps.get("pip") or []),
+        "pip_installed": [],
+        "pip_still_missing": [],
+        "npm_installed": (None if not deps.get("npm") else ((source_dir / "node_modules").exists())),
+        "npm_missing": False,
+        "external": [
+            {"name": d.get("name", ""), "url": d.get("url", ""), "description": d.get("description", "")}
+            for d in (deps.get("external") or []) if isinstance(d, dict) and d.get("name")
+        ],
+        "assets": checked,
+        "assets_missing": [a["id"] for a in checked if a["status"] != "ok"],
+        "assets_missing_required": [a["id"] for a in missing_required],
+    }
+
+
 def ensure_dependencies(
     deps: dict,
     source_dir: Path,
     source_label: str = "",
     blocking: bool = False,
+    install_assets: bool = False,
+    only_assets: list[str] | None = None,
+    progress_cb=None,
 ) -> dict:
     """统一入口：检测并安装依赖。返回依赖安装结果摘要。
 
     Args:
         deps: parse_dependencies() 返回的结构化依赖 dict
-        source_dir: 插件/技能所在目录（npm install 用）
+        source_dir: 插件/技能所在目录（npm install / assets 落地用）
         source_label: 来源标识（打印日志时更清晰）
         blocking: True 时同步等待 pip install 完成（用户主动点击"重新扫描/安装依赖"时用），
                   False 时后台异步安装不阻塞（启动/热重载时用）
+        install_assets: True 时才真正下载安装 assets（默认只做 stat 体检），
+                        避免启动路径意外触发几百 MB 下载
+        only_assets: 只装这些 id 的资产（None=全部）
+        progress_cb: 资产安装进度回调，收到 {stage, id, pct, message}
 
     Returns:
-        {"pip_installed": [...], "npm_installed": bool|None, "external_reminded": [...]}
+        {"pip_installed": [...], "npm_installed": bool|None, "external_reminded": [...],
+         "assets": [...], "assets_missing": [...], "assets_installed": [...], "assets_failed": [...]}
     """
     label = f"[{source_label}]" if source_label else "[dependency]"
     summary: dict[str, Any] = {
@@ -415,6 +473,11 @@ def ensure_dependencies(
         "npm_installed": None,
         "npm_missing": False,       # 声明了 npm 依赖但 npm 不可用或 install 失败
         "external_reminded": [],
+        "assets": [],
+        "assets_missing": [],
+        "assets_missing_required": [],
+        "assets_installed": [],
+        "assets_failed": [],
     }
 
     # 1) pip
@@ -434,7 +497,33 @@ def ensure_dependencies(
         summary["npm_installed"] = ok
         summary["npm_missing"] = not ok
 
-    # 3) 外部应用（只提示，不安装；完整条目含 url/description 供前端展示下载链接）
+    # 3) 文件型资产（assets）：默认只 stat 体检；install_assets=True 才真正下载/解压/跑脚本
+    assets = deps.get("assets") or []
+    if assets:
+        checked = asset_installer.check_assets(assets, source_dir)
+        summary["assets"] = checked
+        summary["assets_missing"] = [a["id"] for a in checked if a["status"] != "ok"]
+        summary["assets_missing_required"] = [
+            a["id"] for a in checked if a["status"] != "ok" and not a.get("optional")
+        ]
+        if install_assets and summary["assets_missing"]:
+            print(f"{label} 安装 {len(summary['assets_missing'])} 个文件型依赖...")
+            res = asset_installer.install_assets(
+                assets, source_dir, progress=progress_cb, only_ids=only_assets,
+            )
+            summary["assets_installed"] = [r["id"] for r in res["results"] if r["ok"]
+                                           and r["message"] != "已就位，跳过"]
+            summary["assets_failed"] = [{"id": r["id"], "error": r["message"]}
+                                        for r in res["results"] if not r["ok"]]
+            # 装完复检，得到最终状态
+            checked = asset_installer.check_assets(assets, source_dir)
+            summary["assets"] = checked
+            summary["assets_missing"] = [a["id"] for a in checked if a["status"] != "ok"]
+            summary["assets_missing_required"] = [
+                a["id"] for a in checked if a["status"] != "ok" and not a.get("optional")
+            ]
+
+    # 4) 外部应用（只提示，不安装；完整条目含 url/description 供前端展示下载链接）
     external = deps.get("external") or []
     if external:
         _remind_external_deps(external)

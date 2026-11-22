@@ -86,7 +86,9 @@ def reset_stop_event(token):
 
 
 import core.store as _store
-from core.dependency_manager import parse_dependencies, ensure_dependencies
+from core.dependency_manager import (
+    parse_dependencies, ensure_dependencies, check_dependencies,
+)
 
 
 def _plugins_root() -> Path:
@@ -357,19 +359,29 @@ def _register_one(plugin_dir: Path, blocking: bool = False) -> dict | None:
         return None
 
     # ----------------------------------------------------------
-    # 依赖检测与安装 — 仅用户主动触发（blocking=True，能力管理页
-    # 「重新扫描/安装依赖」）时执行；启动/热重载路径跳过，
-    # 避免 pip 子进程检测拖慢后端启动
+    # 依赖检测与安装
+    #   - blocking=True（用户主动点「重新扫描 / 安装依赖」）：同步装 pip + npm + assets
+    #   - blocking=False（启动 / 热重载 / 市场安装后）：只做零开销体检（stat 文件），
+    #     不 pip show、不联网、不下载 —— 保证后端启动不被拖慢
     # ----------------------------------------------------------
     dep_summary: dict = {}
     raw_deps = manifest.get("dependencies")
     # 若 manifest 没有，也尝试从 tool.yaml 顶层取
     if raw_deps is None:
         raw_deps = tool_yaml.get("dependencies")
-    if raw_deps is not None and blocking:
+    if raw_deps is not None:
         parsed = parse_dependencies(raw_deps)
         try:
-            dep_summary = ensure_dependencies(parsed, plugin_dir, source_label=f"plugin:{name}", blocking=blocking)
+            if blocking:
+                dep_summary = ensure_dependencies(
+                    parsed, plugin_dir, source_label=f"plugin:{name}",
+                    blocking=True,
+                    # 这里**不装 assets**：走阻塞式 HTTP 请求去下 115MB 资产会让前端超时，
+                    # 资产统一由 /commands/dependencies/install 的后台任务安装。
+                    install_assets=False,
+                )
+            else:
+                dep_summary = check_dependencies(parsed, plugin_dir)
         except Exception as e:
             print(f"[plugins] WARN 插件 {name} 依赖检测异常: {e}")
 
@@ -428,9 +440,20 @@ def _register_one(plugin_dir: Path, blocking: bool = False) -> dict | None:
                 ext_names = [d.get("name", "") for d in dep_summary["external"] if d.get("name")]
                 if ext_names:
                     parts.append(f"需要外部应用: {', '.join(ext_names)}")
+            miss_assets = dep_summary.get("assets_missing_required") or []
+            if miss_assets:
+                parts.append(f"缺少文件型依赖: {', '.join(miss_assets)}（能力管理 → 依赖安装 可一键安装）")
             return {"error": " | ".join(parts)}
         run_fn = _stub_run
         status = "dependency_error" if dep_summary.get("pip_still_missing") or dep_summary.get("pip_install_failed") or dep_summary.get("npm_missing") else "load_error"
+
+    # 代码能加载、但 manifest 声明的"必需"文件型依赖还没就位 —— 也要如实标出来，
+    # 否则用户看到"已安装"却用不了（桌宠缺 Electron 运行时就是这种）
+    if status == "ok" and dep_summary.get("assets_missing_required"):
+        status = "dependency_error"
+        _miss = ", ".join(dep_summary["assets_missing_required"])
+        load_error = load_error or f"缺少文件型依赖: {_miss}（能力管理 → 依赖安装 可一键安装）"
+        print(f"[plugins] WARN 插件 {name} 缺少文件型依赖: {_miss}")
 
     # 从 tool.yaml 拿参数列表（兼容旧 PLUGIN_PARAMS 字段）
     params_list: list[dict] = tool_yaml.get("parameters", []) or []
@@ -477,24 +500,36 @@ def plugin_dependencies_snapshot() -> dict[str, dict]:
     """返回所有插件的依赖汇总快照（前端依赖管理面板用）。
 
     每个条目：
-      {type, label, status, load_error,
+      {type, label, status, load_error, ready,
        pip: [...所有 pip 规格], pip_still_missing: [...最终缺失的],
-       npm_installed: bool|None, npm_missing: bool, external: [{name, url, description}]}
+       npm_installed: bool|None, npm_missing: bool, external: [{name, url, description}],
+       assets: [{id, kind, optional, status, size, sha256, target, marker, reason, warn}],
+       assets_missing: [...], assets_missing_required: [...]}
+
+    ready = 代码加载成功 且 所有"必需"文件型依赖都已就位 —— 前端据此区分
+    「已安装」与「可直接使用」。
     """
     out: dict[str, dict] = {}
     for name, p in PLUGIN_REGISTRY.items():
         deps = p.get("dependencies") or {}
+        miss_req = deps.get("assets_missing_required") or []
         out[name] = {
             "type": "plugin",
             "label": p.get("label", name),
             "status": p.get("status", "ok"),
             "load_error": p.get("load_error"),
+            "ready": p.get("status", "ok") == "ok" and not miss_req,
             "pip": deps.get("pip_checked", []),
             "pip_installed": deps.get("pip_installed", []),
             "pip_still_missing": deps.get("pip_still_missing", []),
             "npm_installed": deps.get("npm_installed"),
             "npm_missing": deps.get("npm_missing", False),
             "external": deps.get("external", []),
+            "assets": deps.get("assets", []),
+            "assets_missing": deps.get("assets_missing", []),
+            "assets_missing_required": miss_req,
+            "assets_installed": deps.get("assets_installed", []),
+            "assets_failed": deps.get("assets_failed", []),
         }
     return out
 

@@ -12,6 +12,10 @@ interface MarketItem {
   installed?: boolean; enabled?: boolean; preview?: string; bg_type?: string; agent_count?: number
   // 我的发布：false=已发布到本地市场但未推送到远程；null/undefined=无法判断
   pushed?: boolean | null
+  // 插件专有：装上了但文件型依赖没就位 → ready=false（"已安装"≠"能用了"）
+  ready?: boolean | null
+  assets_missing?: string[]
+  missing_bytes?: number
 }
 
 const KIND_ICON: Record<string, string> = {
@@ -168,6 +172,17 @@ function clearSearch() {
 async function install(m: MarketItem, version?: string) {
   const k = keyOf(m)
   if (busy.value) return
+  // 已安装但缺文件型依赖 → 不重新下载整个插件，只补装依赖
+  if (m.kind === 'plugin' && m.installed && m.ready === false) {
+    toast.value = `${m.name}：正在补装缺失依赖…`
+    try {
+      const r = await api.capabilities.installDeps([m.id], ['pip', 'npm', 'assets'])
+      pollPrepare(r.job_id, k, m.name)
+    } catch (e) {
+      toast.value = `补装失败：${(e as Error).message}（可在 能力管理 → 依赖安装 重试）`
+    }
+    return
+  }
   busy.value = k
   try {
     const r = await api.market.install(m.kind, m.id, version)
@@ -184,7 +199,15 @@ async function install(m: MarketItem, version?: string) {
     if (r?.kind === 'extension' && r?.need_restart) {
       tip += '，含后端服务，重启后端后生效'
     }
-    toast.value = tip
+    if (r?.job_id && r?.plugin) {
+      // 插件带了"重依赖"（Electron 运行时 / 私有 venv 等）：后端已自动排了
+      // 后台安装任务，直接跟这个任务的进度，别再重复起一个。
+      tip += '，正在准备依赖…'
+      toast.value = tip
+      pollPrepare(r.job_id, k, m.name)
+    } else {
+      toast.value = tip
+    }
     await loadKinds()
     await loadItems()
     await refreshLocal(m.kind)
@@ -193,6 +216,42 @@ async function install(m: MarketItem, version?: string) {
   } finally {
     busy.value = ''
   }
+}
+
+// —— 安装依赖进度（市场安装后的"准备中"阶段）——
+const preparing = ref<{ key: string; name: string; pct: number; stage: string; bytes: string } | null>(null)
+let prepareTimer: number | undefined
+
+function pollPrepare(jobId: string, key: string, label: string) {
+  preparing.value = { key, name: label, pct: 0, stage: '准备中', bytes: '' }
+  if (prepareTimer) window.clearInterval(prepareTimer)
+  prepareTimer = window.setInterval(async () => {
+    try {
+      const r = await api.capabilities.depJob(jobId)
+      const jb = r?.job
+      if (!jb) throw new Error(r?.error || '任务丢失')
+      const mbStr = jb.bytes_total
+        ? `${(jb.bytes_done / 1048576).toFixed(0)}/${(jb.bytes_total / 1048576).toFixed(0)} MB`
+        : ''
+      preparing.value = { key, name: label, pct: jb.pct || 0, stage: jb.stage || '', bytes: mbStr }
+      if (jb.done) {
+        window.clearInterval(prepareTimer)
+        prepareTimer = undefined
+        if (jb.error) {
+          toast.value = `${label} 依赖准备失败：${jb.error}（可在 能力管理 → 依赖安装 重试）`
+        } else {
+          toast.value = `✓ ${label} 已就绪，可直接使用`
+        }
+        preparing.value = null
+        await loadItems()
+      }
+    } catch (e) {
+      if (prepareTimer) window.clearInterval(prepareTimer)
+      prepareTimer = undefined
+      preparing.value = null
+      toast.value = `${label} 依赖准备中断：${(e as Error).message}`
+    }
+  }, 900)
 }
 
 async function refreshLocal(kind: string) {
@@ -208,13 +267,22 @@ async function refreshLocal(kind: string) {
 }
 
 function installDisabled(m: MarketItem) {
-  if (busy.value === keyOf(m)) return true
+  const k = keyOf(m)
+  if (busy.value === k) return true
+  if (preparing.value?.key === k) return true
+  // 已安装但"未就绪"（插件缺文件型依赖）允许点击 → 补装依赖
+  if (m.installed && m.kind === 'plugin' && m.ready === false) return false
   return !!m.installed && LOCAL_KINDS.includes(m.kind)
 }
 
 function installText(m: MarketItem) {
-  if (busy.value === keyOf(m)) return '下载中…'
-  if (m.installed && LOCAL_KINDS.includes(m.kind)) return '已安装'
+  const k = keyOf(m)
+  if (preparing.value?.key === k) return `准备依赖 ${preparing.value.pct}%`
+  if (busy.value === k) return '下载中…'
+  if (m.installed && LOCAL_KINDS.includes(m.kind)) {
+    if (m.kind === 'plugin' && m.ready === false) return '补装依赖'
+    return '已安装'
+  }
   return '下载'
 }
 
@@ -897,6 +965,8 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
   if (searchTimer) window.clearTimeout(searchTimer)
+  if (prepareTimer) window.clearInterval(prepareTimer)
+  if (toastTimer) window.clearTimeout(toastTimer)
 })
 </script>
 

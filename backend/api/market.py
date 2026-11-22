@@ -62,9 +62,25 @@ KIND_LABEL = dict(KIND_ORDER)
 _CAP_TYPE_LABEL = {"commands": "命令", "skills": "技能", "plugins": "插件"}
 
 # 复制资源目录时排除的运行时垃圾
-_EXCLUDE_DIRS = {"__pycache__", "_webengine_profile", "node_modules", ".git", ".pytest_cache", ".runtime"}
-_EXCLUDE_SUFFIX = {".pyc", ".pyo", ".log", ".bak", ".tmp"}
+# 注意：assets/_tts_env/_tts/_workers/_frames/electron_runtime 这类"文件型依赖"目录
+# （见 manifest.dependencies.assets）体积可达几百 MB 且不进 git，发布时绝不能一起复制，
+# 否则市场仓库每次发布会多出 600MB 垃圾，还会撞 GitHub 单文件 100MiB 限制。
+_EXCLUDE_DIRS = {
+    "__pycache__", "_webengine_profile", "node_modules", ".git", ".pytest_cache",
+    ".runtime", "_tts_env", "_workers", "_frames", "electron_runtime",
+    ".venv", "venv", "_venv", "_model_cache", "models_cache",
+}
+# 这些目录名"可能小也可能大"：小图标要跟着走，大资源（几百 MB）不能进 git。
+# 只有整目录超过 _BULK_DIR_MAX 才剪掉，由 dependencies.assets 负责下载。
+_BULK_DIRS = {"assets", "_tts"}
+# 阈值取 300MB：desktop_pet 的 Live2D 模型 assets（121MB）要继续走 git
+#（老用户仓库里已跟踪它，突然不发布等于把模型从市场抽走）；
+# 真有 300MB+ 的资源目录才剪掉，由 dependencies.assets 下载。
+_BULK_DIR_MAX = 300 * 1024 * 1024
+_EXCLUDE_SUFFIX = {".pyc", ".pyo", ".log", ".old", ".bak", ".tmp"}
 _EXCLUDE_FILES = {".DS_Store", "Thumbs.db"}
+# 大文件兜底：超过该体积的文件不复制（GitHub 单文件硬限 100MiB，留出余量）
+_MAX_COPY_BYTES = 90 * 1024 * 1024
 
 # 保护 index.json 读写 + 基于 index.json 的 git add/commit 操作
 # 任何时刻只允许一个操作修改或依赖 index.json，避免 sync/publish/push 互相覆盖
@@ -196,6 +212,30 @@ def _alloc_local_id(domain: str) -> int:
     raise HTTPException(500, f"无法为 {domain} 分配新 id")
 
 
+def _too_big(p: Path) -> bool:
+    try:
+        return p.stat().st_size > _MAX_COPY_BYTES
+    except OSError:
+        return False
+
+
+def _dir_too_big(p: Path, cap: int = _BULK_DIR_MAX) -> bool:
+    """目录累计体积超过 cap 就视为"重资源"，不随市场发布（累计到 cap 即早退）。"""
+    total = 0
+    try:
+        for root, _dirs, files in os.walk(p):
+            for fn in files:
+                try:
+                    total += (Path(root) / fn).stat().st_size
+                except OSError:
+                    continue
+                if total > cap:
+                    return True
+    except OSError:
+        return False
+    return False
+
+
 def _copy_dir(src: Path, dest: Path, overwrite: bool = False) -> None:
     if dest.exists():
         if not overwrite:
@@ -209,7 +249,12 @@ def _copy_dir(src: Path, dest: Path, overwrite: bool = False) -> None:
             p = Path(_d) / n
             if n in _EXCLUDE_DIRS or n in _EXCLUDE_FILES:
                 out.add(n)
+            elif p.is_dir() and n in _BULK_DIRS and _dir_too_big(p):
+                out.add(n)
             elif p.is_file() and p.suffix.lower() in _EXCLUDE_SUFFIX:
+                out.add(n)
+            elif p.is_file() and _too_big(p):
+                # 超大单文件（运行时/权重）不进市场，由 dependencies.assets 下载
                 out.add(n)
         return out
 
@@ -252,12 +297,39 @@ def _installed_state(items: list[dict]) -> None:
     combo_names = set(combos.keys())
     combo_market_ids = {str(rec.get("market_id")) for rec in combos.values()
                         if rec.get("market_id")}
+    # 插件「装上了」不等于「能用了」：还要看 manifest 声明的必需文件型依赖是否就位。
+    # 按目录反查注册表（市场 id 与 manifest name 不一定相同）。
+    try:
+        from plugins import PLUGIN_REGISTRY
+        plugin_state: dict[str, dict] = {}
+        for _name, entry in PLUGIN_REGISTRY.items():
+            src = str(entry.get("_source_dir") or "")
+            if not src:
+                continue
+            deps = entry.get("dependencies") or {}
+            miss = deps.get("assets_missing") or []
+            need_bytes = sum(
+                int(a.get("size") or 0) for a in (deps.get("assets") or [])
+                if a.get("status") != "ok"
+            )
+            plugin_state[Path(src).name] = {
+                "ready": bool(entry.get("status") == "ok" and not deps.get("assets_missing_required")),
+                "assets_missing": miss,
+                "missing_bytes": need_bytes,
+            }
+    except Exception:
+        plugin_state = {}
     for it in items:
         kind, iid = it.get("kind"), it.get("id", "")
         if kind == "skill":
             it["installed"] = (store.ROOT / "skills" / iid).exists()
         elif kind == "plugin":
             it["installed"] = (store.ROOT / "plugins" / iid).exists()
+            if it["installed"]:
+                st = plugin_state.get(iid) or {}
+                it["ready"] = st.get("ready")
+                it["assets_missing"] = st.get("assets_missing") or []
+                it["missing_bytes"] = st.get("missing_bytes") or 0
         elif kind == "background":
             it["installed"] = (store.ROOT / "backgrounds" / iid).exists()
         elif kind == "extension":
@@ -948,17 +1020,36 @@ def _install_directory(item: dict) -> dict:
         raise HTTPException(500, f"市场资源目录缺失：{src}")
     dest = store.ROOT / {"background": "backgrounds", "skill": "skills", "plugin": "plugins"}[kind] / item_id
     _copy_dir(src, dest)
+    job_id = None
+    plugin_name = None
     if kind in ("skill", "plugin"):
         try:
             if kind == "skill":
                 from skills import load_skills
                 load_skills(blocking=False)
             else:
-                from plugins import load_plugins
+                from plugins import PLUGIN_REGISTRY, load_plugins
                 load_plugins(blocking=False)
+                # 找到刚装进来的那个插件，看它声明的依赖是否已就位
+                entry = next(
+                    (e for e in PLUGIN_REGISTRY.values()
+                     if Path(str(e.get("_source_dir", ""))).resolve() == dest.resolve()),
+                    None,
+                )
+                if entry:
+                    plugin_name = entry["name"]
+                    deps = entry.get("dependencies") or {}
+                    if deps.get("pip_still_missing") or deps.get("assets_missing"):
+                        # 市场安装 → 自动进入"准备依赖"阶段（后台跑，不阻塞下载返回）
+                        import core.install_jobs as install_jobs
+                        job_id = install_jobs.start_install_job(
+                            names=[plugin_name], types=["pip", "npm", "assets"],
+                        )["id"]
         except Exception as e:
             print(f"[market] 技能/插件热重载失败（下次启动生效）：{e}")
-    return {"ok": True, "kind": kind, "id": item_id, "name": item.get("name")}
+    return {"ok": True, "kind": kind, "id": item_id, "name": item.get("name"),
+            "plugin": plugin_name, "job_id": job_id,
+            "need_ready": bool(job_id)}
 
 
 def _install_extension(item: dict) -> dict:

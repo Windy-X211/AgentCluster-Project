@@ -159,7 +159,10 @@ def get_dependencies():
         "with_external": sum(1 for d in all_items if d.get("external")),
         "with_pip": sum(1 for d in all_items if d.get("pip")),
         "with_npm": sum(1 for d in all_items if d.get("npm_installed") is not None),
+        "with_assets": sum(1 for d in all_items if d.get("assets")),
+        "with_assets_missing": sum(1 for d in all_items if d.get("assets_missing_required")),
         "with_errors": sum(1 for d in all_items if d.get("status") not in (None, "ok")),
+        "not_ready": sum(1 for d in all_items if d.get("ready") is False),
     }
 
     return {
@@ -167,3 +170,75 @@ def get_dependencies():
         "skills": skills_deps,
         "summary": summary,
     }
+
+
+# ==============================================================
+# 依赖安装任务（带进度）
+# ==============================================================
+
+class DepInstallIn(BaseModel):
+    names: list[str] | None = None          # 空 = 全部
+    types: list[str] | None = None          # pip / npm / assets，空 = 全部
+    kind: str = "plugin"                    # plugin / skill
+
+
+@router.post("/dependencies/install")
+def install_dependencies(payload: DepInstallIn):
+    """启动一个后台依赖安装任务，立即返回 job_id（前端据此显示进度条）。
+
+    与 /reload 的区别：/reload 是同步阻塞（装完才返回），这个不阻塞，
+    适合市场安装后的"自动准备依赖"和面板里的"安装缺失依赖"。
+    """
+    import core.install_jobs as install_jobs
+
+    job = install_jobs.start_install_job(
+        names=payload.names, types=payload.types or None, kind=payload.kind,
+    )
+    return {"ok": True, "job_id": job["id"], "job": job}
+
+
+@router.get("/dependencies/job/{job_id}")
+def get_dependency_job(job_id: str):
+    import core.install_jobs as install_jobs
+
+    job = install_jobs.get_job(job_id)
+    if not job:
+        return {"ok": False, "error": "任务不存在或已过期"}
+    return {"ok": True, "job": job}
+
+
+@router.get("/dependencies/jobs")
+def list_dependency_jobs():
+    import core.install_jobs as install_jobs
+
+    return {"ok": True, "jobs": install_jobs.list_jobs()}
+
+
+@router.get("/dependencies/job/{job_id}/stream")
+def stream_dependency_job(job_id: str):
+    """SSE 进度流（前端可优先用，失败再轮询）。"""
+    import json as _json
+    import time as _time
+
+    from fastapi.responses import StreamingResponse
+
+    import core.install_jobs as install_jobs
+
+    def gen():
+        last = ""
+        deadline = _time.time() + 1800
+        while _time.time() < deadline:
+            job = install_jobs.get_job(job_id)
+            if not job:
+                yield "event: error\ndata: {\"error\":\"job not found\"}\n\n"
+                return
+            payload = _json.dumps(job, ensure_ascii=False)
+            if payload != last:
+                yield f"data: {payload}\n\n"
+                last = payload
+            if job.get("done"):
+                yield "event: done\ndata: {}\n\n"
+                return
+            _time.sleep(0.8)
+
+    return StreamingResponse(gen(), media_type="text/event-stream; charset=utf-8")

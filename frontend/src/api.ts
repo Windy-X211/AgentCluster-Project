@@ -374,6 +374,15 @@ export const api = {
       ),
     run: (d: any) => req('/commands/run', { method: 'POST', body: JSON.stringify(d), timeout: 600_000 }),
     dependencies: () => req<any>('/commands/dependencies'),
+    // 依赖安装任务（带进度）：立即返回 job_id，前端轮询 /dependencies/job/{id}
+    installDeps: (names?: string[], types?: string[], kind: 'plugin' | 'skill' = 'plugin') =>
+      req<{ ok: boolean; job_id: string; job: any }>('/commands/dependencies/install', {
+        method: 'POST',
+        body: JSON.stringify({ names: names ?? null, types: types ?? null, kind }),
+        timeout: 30_000,
+      }),
+    depJob: (jobId: string) =>
+      req<{ ok: boolean; job: any; error?: string }>(`/commands/dependencies/job/${jobId}`, { timeout: 30_000 }),
   },
   presets: {
     list: () => req<any[]>('/param_presets'),

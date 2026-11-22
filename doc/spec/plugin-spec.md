@@ -167,15 +167,187 @@ dependencies: ["requests", "Pillow>=9.0.0"]
 
 | 类型 | 检测方式 | 安装方式 | 失败处理 |
 |------|----------|----------|----------|
-| pip | importlib + `pip show` | `python -m pip install` | 打印 WARN，不阻塞插件加载 |
+| pip | importlib + `pip show` | `python -m pip install` | 打印 WARN，插件状态置 `dependency_error`，不阻塞加载 |
 | npm | 检查 `package.json` 是否存在 | `npm install` | 打印 WARN，不阻塞插件加载 |
+| assets（文件型） | 只 stat `marker` 文件（零开销、不联网） | 后台任务下载/解压/跑自举脚本（见 §5.5） | 必需项缺失 → `status=dependency_error`，`ready=false`；可选项缺失只提示 |
 | external | 不检测 | 只打印名称 + 下载 URL | 一次性提示，不阻塞 |
+
+> 检测分两种：**加载时体检**（`check_dependencies`，只读本地状态，绝不起 pip/网络）
+> 和 **安装时执行**（`ensure_dependencies`，真正 pip/npm/下载）。
+> 程序启动与 `/commands/reload` 只做体检，安装统一走后台任务，避免前端卡死。
 
 ### 5.4 requirements.txt 兼容
 
 如果插件目录下有 `requirements.txt` 但没有 manifest 的 `dependencies.pip`，
 系统**不会**自动读 requirements.txt（保持 manifest 为唯一依赖声明源）。
 建议把核心依赖统一写到 manifest 中。
+
+### 5.5 文件型依赖（assets）：重资源的标准声明方式
+
+**适用场景**：pip 装不了的东西——Electron/Chromium 运行时、私有虚拟环境（venv）、
+模型权重、预编译二进制、几十 MB 以上的静态资源。
+
+**核心约定（必须遵守）**：
+
+1. **不进 git**。市场仓库是 git 仓库，任何单文件 >100 MiB 都会被 GitHub 拒绝推送。
+   大文件一律走 **Release 附件**（`https://github.com/<owner>/<repo>/releases/download/<tag>/<file>`）
+   或任意可直链下载的存储，靠 `url` 字段获取。
+2. **必须给 `marker`**。系统只通过 `marker`（相对插件目录的文件路径）判断"有没有装好"，
+   不会去扫目录体积。`marker` 要选"装完才会出现的文件"（如 `electron_runtime/xxx.exe`、
+   `_venv/.setup_ok`），不能选解压时可能已存在的文件名。
+3. **必须给 `sha256` + `size`**（`kind: zip/tar.gz/file`）。下载后校验，防止半截包/CDN 篡改；
+   缓存按 sha256 全局复用，多个插件引同一资产不会重复下载。
+4. **`target` 必须在插件目录内**。系统对 target 做越界校验，`../` 一律拒绝。
+5. **`optional: false` 才阻断**。必需资产缺失 → `status=dependency_error`，`ready=false`，
+   前端显示"未就绪"；可选资产缺失只提示，不影响主功能。
+6. **压缩包统一用 zip**（系统只用标准库解压，不引入 7z 依赖）。
+
+```yaml
+dependencies:
+  pip: ["PyQt5>=5.15.9"]
+  npm: true
+  assets:
+    # ① 下载官方 Release 的 zip，剥掉顶层目录后落到 electron_runtime/
+    - id: electron_runtime            # 唯一标识，前端/日志里用它区分
+      kind: zip                       # zip | tar.gz | tgz | file | script | model
+      url: "https://github.com/Windy-X211/AgentCluster-Market/releases/download/assets-v1/electron_runtime-win32-x64.zip"
+      sha256: "ac890ab88018a59cf56ffd2f39cf50484bbd3d0c3e000f779e7bb504321c03e3"
+      size: 120283181                 # 字节，用于进度条和"要下多大"的预期
+      target: electron_runtime        # 解压落地目录（相对插件目录）
+      marker: electron_runtime/Hime Display.exe   # 判定"已就位"的文件
+      strip_root: true                # zip 内含顶层目录时剥掉它
+      optional: false
+
+    # ② 私有 venv：交给插件自带的自举脚本装（pip 包太大、需要独立环境）
+    - id: tts_env
+      kind: script
+      entry: tools/tts_setup.py       # 必须在插件目录内
+      args: ["--install", "--json"]
+      target: _tts_env
+      marker: _tts_env/.setup_ok
+      est_size: 176160768
+      optional: true                  # 首次用到时再装也能接受 → 不阻断主功能
+      timeout: 1800
+```
+
+**字段说明**
+
+| 字段 | 必填 | 说明 |
+|------|------|------|
+| `id` | 是 | 资产唯一标识，同一插件内不可重复 |
+| `kind` | 是 | `zip` / `tar.gz` / `tgz` / `file`（单文件下载）/ `script`（跑自举脚本）/ `model`（modelscope→huggingface 兜底） |
+| `url` | zip/tar/file 必填 | 直链；支持 `http(s)://` 和 `file://`（本地测试用） |
+| `sha256` | zip/tar/file 必填 | 小写十六进制，下载后校验，不匹配即失败并删坏包 |
+| `size` | 建议 | 字节数，用于进度条 `bytes_total` 与"缺失体积 `missing_bytes`" |
+| `target` | 是 | 落地路径（相对插件目录，禁止越界） |
+| `marker` | 是 | 就位判定文件（相对插件目录） |
+| `strip_root` | 否 | zip/tar 去掉单一顶层目录后落地，默认 false |
+| `optional` | 否 | 默认 **false**（必需）。写 `true` 表示缺失不阻断 |
+| `entry` / `args` | script 必填 | 自举脚本路径（插件目录内）+ 参数列表 |
+| `timeout` | 否 | 自举脚本超时秒数，默认 1800 |
+
+**安装语义**
+
+- 已就位（marker 存在）→ 直接跳过，幂等；重复点安装不会重下。
+- 下载 → 校验 sha256 → 解压到临时目录 → **原子替换** target（旧目录先备份，失败回滚）。
+- 下载支持 **Range 断点续传**、镜像 `mirrors` 回退、3 次重试；缓存落在
+  `%LOCALAPPDATA%\AgentCluster\cache\assets\<sha256>\`，删插件不影响缓存，重装秒完成。
+- 同一资产并发安装会串行化（市场装插件 + 手动点"安装缺失依赖"不会抢同一个半截文件）。
+
+### 5.6 自举脚本（bootstrap）的三条边界
+
+`kind: script` 让插件自己装复杂环境（典型是私有 venv），但必须守住三条：
+
+1. **必须在插件目录内**：`entry` 越界（`../`、绝对路径）直接拒绝执行。
+2. **只允许 `.py` / `.ps1`**：其他后缀一律拒绝，避免被市场里的坏包当任意可执行文件跑。
+3. **装前可见**：前端会在安装确认里列出**将执行的确切命令**（解释器 + 脚本 + args），
+   用户点过才跑。
+
+脚本自身要求：
+
+- **幂等**：已装好就立即返回（检查自己的 marker，如 `.setup_ok`），不要重复创建 venv。
+- **只写自己的 target 目录**：不要碰插件源码、不要写系统目录。
+- **进度用 JSON 行**：`--json` 模式下每行输出一个对象，系统逐行解析并转成进度：
+
+```json
+{"stage": "venv", "pct": 10, "message": "创建虚拟环境"}
+{"stage": "pip", "pct": 55, "message": "安装 torch"}
+{"stage": "done", "pct": 100, "message": "已就绪"}
+```
+
+  非 JSON 行会被当作日志收集（前端最多展示 80 行），不会打断进度解析。
+- **只有真正装完才写 marker**：装一半就写 marker 会让系统误判"已就位"。
+
+最小自举脚本骨架：
+
+```python
+#!/usr/bin/env python3
+import json, os, subprocess, sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+TARGET = HERE.parent / "_venv"          # 与 manifest 的 target 一致
+MARKER = TARGET / ".setup_ok"
+JSON = "--json" in sys.argv
+
+def emit(stage, pct, message=""):
+    if JSON:
+        print(json.dumps({"stage": stage, "pct": pct, "message": message}, ensure_ascii=False), flush=True)
+
+def ready() -> bool:
+    """幂等判定：marker 在 且 关键包能 import"""
+    if not MARKER.exists():
+        return False
+    code = "import requests, numpy"
+    py = TARGET / "Scripts" / "python.exe" if os.name == "nt" else TARGET / "bin" / "python"
+    return subprocess.run([str(py), "-c", code], capture_output=True).returncode == 0
+
+def main():
+    if ready():
+        emit("done", 100, "已就绪，跳过")
+        return 0
+    MARKER.unlink(missing_ok=True)                      # 半残则重装
+    emit("venv", 10, "创建虚拟环境")
+    subprocess.run([sys.executable, "-m", "venv", str(TARGET)], check=True)
+    py = TARGET / "Scripts" / "python.exe" if os.name == "nt" else TARGET / "bin" / "python"
+    emit("pip", 20, "安装依赖")
+    subprocess.run([str(py), "-m", "pip", "install", "-r", str(HERE / "requirements-tts.txt")], check=True)
+    MARKER.write_text("ok", encoding="utf-8")
+    emit("done", 100, "已就绪")
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())
+```
+
+### 5.7 发布到市场前的 10 条检查
+
+| # | 检查项 | 不通过的后果 |
+|---|--------|-------------|
+| 1 | 目录里没有 >100 MiB 的单文件（`electron_runtime/`、`_venv/`、权重都在 `.gitignore` 里） | GitHub 拒收，整个发布失败 |
+| 2 | 大文件已打 zip 并**上传成 Release 附件**，`url`/`sha256`/`size` 三件套与实物一致 | 用户装上后永远缺资产 |
+| 3 | 每个资产都有 `marker`，且 marker 只有"装完"才存在 | 误判已就位 / 反复重装 |
+| 4 | `optional` 想清楚：缺了会阻断主功能的才写 `false` | 用户功能残废或被迫下大包 |
+| 5 | `.gitignore` 排除运行期产物（`_tts_env/ _workers/ assets/ _frames/ _webdriver_profile/ *.log`） | 市场仓库膨胀、推送超时 |
+| 6 | manifest 的 `version` 与市场 `index.json` 一致（发布脚本自动同步） | 用户看到旧版本/装到旧声明 |
+| 7 | 插件里没有密钥、账号、绝对路径写死（见 §9） | 泄露 / 别人机器直接报错 |
+| 8 | 缺依赖时的降级路径明确：要么报错，要么降级并**大声告警**（不要静默） | 用户以为装好了其实没好 |
+| 9 | 本地跑过一次 `POST /commands/dependencies/install` 全流程，`ready=true` | 市场端第一次真实下载就翻车 |
+| 10 | README 写明"首次使用会下载多大"，并给出离线安装方式（手动放目录 + marker） | 用户被 115 MB 下载惊到 / 断网没法用 |
+
+### 5.8 前后端契约（开发者需要知道的现状）
+
+| 层 | 接口 | 说明 |
+|----|------|------|
+| 加载体检 | `check_dependencies(deps, plugin_dir)` | 只 stat marker，零网络零 pip，返回 `assets/assets_missing/assets_missing_required` |
+| 执行安装 | `ensure_dependencies(deps, plugin_dir, install_assets=True, progress_cb=…)` | 后台线程里跑，pip/npm/assets 全走完 |
+| 后台任务 | `POST /commands/dependencies/install` `{names, types}` → `{job_id}` | `types` 取 `pip/npm/assets` 子集 |
+| 任务进度 | `GET /commands/dependencies/job/<id>` / `.../stream`（SSE） | 字段 `stage/pct/current/bytes_done/bytes_total/done/error` |
+| 状态快照 | `GET /commands/dependencies` | 每项带 `ready`、`assets_missing`、`missing_bytes` |
+| 市场安装 | `POST /market/install` | 装完若依赖仍缺，**自动**入队一个后台任务并回 `job_id`；`plugin.ready=false` 时前端显示"补装依赖" |
+
+> 因此插件作者**不需要**自己写"检测/下载/重试/解压/校验"逻辑——manifest 写清 `assets` 即可，
+> 市场装、面板装、市场外手动装走的都是同一条路径。
 
 ## 6. 加载流程
 
@@ -185,13 +357,20 @@ dependencies: ["requests", "Pillow>=9.0.0"]
   ├─ 对每个目录：
   │    ├─ 检查 manifest.yaml / tool.yaml / tool.py 是否都存在
   │    ├─ 解析 manifest.yaml 元数据
-  │    ├─ 【NEW】解析 dependencies 字段
-  │    │    ├─ pip: 检测已安装的，对缺失的逐个 pip install
-  │    │    ├─ npm: 目录有 package.json 时执行 npm install
+  │    ├─ 解析 dependencies 字段
+  │    │    ├─ 加载时【只体检】：pip 已装？npm 有 package.json？assets 的 marker 在？
+  │    │    │    （不起 pip、不联网、不下载 → 启动不被 115 MB 卡住）
+  │    │    ├─ blocking=True（/commands/reload、能力管理页手动触发）时才真正 pip install
   │    │    └─ external: 打印下载提示（一次性）
   │    ├─ 动态 import tool.py
+  │    ├─ 代码 OK 但必需 assets 缺失 → status=dependency_error + load_error 写明缺什么
   │    └─ 注册到 PLUGIN_REGISTRY
   └─ 已删除/损坏的插件自动从注册表移除
+
+后台安装任务（市场安装 / 面板"安装缺失依赖"）
+  → install_jobs.start_install_job(names, types)
+     ├─ ensure_dependencies(blocking=True, install_assets=…)
+     └─ 完成后 load_plugins(blocking=False) 刷新注册表
 ```
 
 ### 热重载
@@ -308,6 +487,9 @@ dependencies:
 | npm install 没执行 | 目录下没 package.json 或 npm 不在 PATH | 确认 package.json 存在，手动 npm install |
 | 依赖安装失败但插件还在 | 依赖检测失败不会阻止加载 | 在 tool.py 的 run() 里 try-except 返回 error |
 | 依赖提示一直出现 | external 下载提示只会打印一次 | 重启程序会重置提示缓存 |
+| 插件显示"未就绪 / 依赖异常" | 必需 `assets` 的 marker 不存在 | 能力管理 → 依赖安装 → 安装此插件；或按 README 手动放目录后补齐 marker |
+| 市场装完点"补装依赖"没反应 | 资产服务器不可达 / sha256 不符 | 看任务日志（`/commands/dependencies/job/<id>`），确认 `url` 与 Release 附件一致 |
+| 每次启动都提示要下载 | 上次装到一半就中断（marker 被写了） | 删掉 target 目录与 marker 重装；自举脚本只在真正成功后写 marker |
 | 分享插件后泄露邮箱/授权码 | 敏感配置误存进插件文件夹 | 按第 9 节把配置移到用户级目录（`%LOCALAPPDATA%\AgentCluster\userdata\`），并从插件目录清除残留的 `*config*.json` |
 
 ## 9. 敏感信息与配置存储（强制）
@@ -332,7 +514,9 @@ dependencies:
 
 ## 10. 规范演进
 
-- 当前版本：v1.1（新增 9. 敏感信息与配置存储强制规范）
+- 当前版本：v1.2（新增 §5.5 文件型依赖 assets / §5.6 自举脚本边界 / §5.7 发布前检查 / §5.8 前后端契约）
+- v1.1（新增 9. 敏感信息与配置存储强制规范）
 - v1.0（2026-10）：首版
 - 与 Dify plugin 规范兼容（manifest.yaml / tool.yaml 字段对齐）
 - 新增 `dependencies` 字段为本系统扩展，其他平台会忽略它
+- v1.2 的 `assets` 同样是本系统扩展：其他平台不认，但只要 `marker` 在，本系统就能正确识别"已手动装好"
