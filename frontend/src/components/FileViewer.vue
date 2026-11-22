@@ -212,7 +212,9 @@ function kindOf(name: string): Kind {
 const kind = computed<Kind>(() => (props.file ? kindOf(props.file.name) : 'text'))
 const ext = computed(() => extOf(props.file?.name || ''))
 const editable = computed(() => kind.value === 'md' || kind.value === 'text' || kind.value === 'html')
-const sizeText = computed(() => formatSize(props.file?.size || 0))
+// 聊天引用等入口拿不到真实大小时传入 size=0，加载后用后端返回的真实值修正显示
+const realSize = ref(0)
+const sizeText = computed(() => formatSize(realSize.value || props.file?.size || 0))
 const icon = computed(() => {
   const e = ext.value
   if (IMAGE_EXTS.has(e)) return '🖼'
@@ -301,6 +303,7 @@ function reset() {
   officeFallback.value = false
   pptxFallback.value = false
   pptxCount.value = 0
+  realSize.value = 0
 }
 
 function cleanupAll() {
@@ -311,11 +314,10 @@ function cleanupAll() {
 // —— Markdown：渲染（含相对路径图片重写） ——
 const mdHtml = computed(() => {
   if (kind.value !== 'md' || mode.value !== 'preview' || !text.value) return ''
-  const cid = props.canvasId
   const f = props.file
-  if (cid == null || !f) return ''
+  if (!f) return ''
   try {
-    return rewriteRelImages(renderMarkdown(text.value), f.path, cid)
+    return rewriteRelImages(renderMarkdown(text.value), f.path)
   } catch {
     return ''
   }
@@ -331,12 +333,16 @@ function joinRel(dir: string, rel: string): string {
   return stack.join('\\')
 }
 
-function rewriteRelImages(html: string, mdPath: string, cid: number): string {
+function rewriteRelImages(html: string, mdPath: string): string {
+  const cid = props.canvasId
   const dir = mdPath.replace(/[\\/][^\\/]*$/, '')
   return html.replace(/<img\b([^>]*?)src="([^"]*)"([^>]*)>/gi, (m, pre, s, post) => {
     if (!s || /^(https?:|data:|blob:|\/\/|#|\/)/i.test(s)) return m
     const abs = joinRel(dir, s)
-    return `<img${pre}src="${api.canvases.fileRawUrl(cid, abs)}"${post}>`
+    const url = cid != null
+      ? api.canvases.fileRawUrl(cid, abs)
+      : api.fs.rawUrl(abs)
+    return `<img${pre}src="${url}"${post}>`
   })
 }
 
@@ -352,6 +358,7 @@ async function readText(cid: number | null, path: string): Promise<string> {
     : await fetch(`${API_BASE}/api/fs/read?path=` + encodeURIComponent(path))
   const d = await r.json().catch(() => null)
   if (!r.ok || !d?.ok) throw new Error(extError(d, `${r.status} ${r.statusText}`))
+  if (d.size && !realSize.value) realSize.value = d.size
   return d.content || ''
 }
 
