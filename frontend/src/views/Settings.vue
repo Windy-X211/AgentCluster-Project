@@ -6,6 +6,7 @@ import { api } from '@/api'
 import FileExplorerDialog from '@/components/FileExplorerDialog.vue'
 import { getAvatarGradient } from '@/utils/avatar'
 import { testSuccess, testError } from '@/utils/sound'
+import { bgThumbStyle, defaultBgStyleFor } from '@/utils/background'
 
 const models = useModelStore()
 const settings = useSettingsStore()
@@ -216,12 +217,8 @@ async function updateSlideshowSettings(patch: { interval?: number; transition?: 
   }
 }
 
-function bgThumbStyle(bg: any): any {
-  if (bg.thumbnail && bg.type !== 'video') {    return { backgroundImage: `url(${api.backgrounds.rawUrl(bg.id, bg.thumbnail)})`, backgroundSize: 'cover', backgroundPosition: 'center' }
-  }
-  if (bg.preview) return { background: bg.preview }
-  return { background: 'linear-gradient(135deg, #080808, #000000)' }
-}
+/* 背景缩略样式统一由 utils/background 提供：沉浸态背景面板也用它，避免两套写法 */
+/* bgThumbStyle / defaultBgStyleFor 从 '@utils/background' 引入 */
 
 /* —— 背景缩略：静止态显示代表画面，悬停时换真实动画/视频并浮出放大预览 —— */
 const bgHoverId = ref<string | null>(null)
@@ -235,21 +232,7 @@ function bgRawUrl(bg: any) {
 }
 
 /** 默认背景卡：按当前主题给出真实底光，避免科技白下显示成一块黑 */
-const defaultBgStyle = computed(() => {
-  if (layout.theme === 'tech-white') {
-    return {
-      background:
-        'radial-gradient(58% 54% at 6% 0%, rgba(37,99,235,.15), transparent 62%),' +
-        'radial-gradient(44% 44% at 94% 2%, rgba(124,58,237,.11), transparent 60%),' +
-        'radial-gradient(52% 48% at 62% 102%, rgba(14,165,233,.12), transparent 64%),' +
-        'linear-gradient(158deg, #ffffff 0%, #f6faff 46%, #ecf2fe 100%)',
-    }
-  }
-  if (layout.theme === 'eye-care') {
-    return { background: 'radial-gradient(ellipse at 30% 20%, #faf3df 0%, #f4ecd6 70%)' }
-  }
-  return { background: 'radial-gradient(ellipse at 30% 20%, #080808 0%, #000000 70%)' }
-})
+const defaultBgStyle = computed(() => defaultBgStyleFor(layout.theme))
 
 function clearBgTimers() {
   if (bgHoverTimer) { clearTimeout(bgHoverTimer); bgHoverTimer = null }

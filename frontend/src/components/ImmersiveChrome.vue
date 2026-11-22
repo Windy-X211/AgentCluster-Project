@@ -4,7 +4,8 @@
  *
  * 组成：
  *   · 角落球   —— 常驻、唯一稳定可点的宿主入口（iframe 抢走键盘后 Esc 收不到时的兜底）
- *   · 细条顶栏 —— 进入时自动展开 3.2s，之后收起；含状态、工作输出、返回工作台、窗口三键
+ *   · 细条顶栏 —— 进入时自动展开 3.2s，之后收起；含状态、切换背景、工作输出、返回工作台、窗口三键
+ *   · 背景面板 —— ImmersiveBgPicker（条内「背景」按钮展开，点卡片即时生效）
  *   · 状态徽标 —— 细条收起时，只要画布/智能体在工作就常驻顶部居中，点击直接看输出
  *   · 输出浮窗 —— RunPeekPanel（跨会话聚合的实时输出）
  */
@@ -14,6 +15,7 @@ import { isDesktop, windowAPI } from '@/utils/env'
 import { useSnap } from '@/composables/useSnap'
 import { useRunningUnits } from '@/composables/useRunningUnits'
 import RunPeekPanel from './RunPeekPanel.vue'
+import ImmersiveBgPicker from './ImmersiveBgPicker.vue'
 
 const layout = useLayoutStore()
 const { units, hasWork, summary } = useRunningUnits()
@@ -25,6 +27,7 @@ const hint = ref('')
 
 const barOpen = computed(() => layout.immersiveBarOpen)
 const peekOpen = computed(() => layout.immersivePeek)
+const pickerOpen = computed(() => layout.immersiveBgPicker)
 
 /** 细条收起 + 有工作在跑 → 顶部居中的状态徽标 */
 const showChip = computed(() => hasWork.value && !barOpen.value)
@@ -52,11 +55,12 @@ onMounted(() => {
   window.addEventListener('keydown', onKeydown)
   // 提示 + 细条自动收起
   hint.value = layout.backgroundId
-    ? '已进入沉浸模式 · 若背景是可交互 HTML（小游戏），点击画面即可操作；点右上角图标唤出控制条'
-    : '已进入沉浸模式 · 当前还没设置背景，去 设置 → 外观设置 → 背景 选一个或导入 HTML 小游戏'
+    ? '已进入沉浸模式 · 若背景是可交互 HTML（小游戏），点击画面即可操作；点右上角图标唤出控制条，条内「背景」可随时换背景'
+    : '已进入沉浸模式 · 当前还没设置背景，点控制条「背景」直接挑一个，或去 设置 → 外观设置 → 背景 导入 HTML 小游戏'
   hintTimer = setTimeout(() => { hint.value = '' }, 5200)
   barTimer = setTimeout(() => {
-    if (!layout.immersivePeek) layout.immersiveBarOpen = false
+    // 输出浮窗 / 背景面板还开着就别收细条，否则浮层会跟着一起消失
+    if (!layout.immersivePeek && !layout.immersiveBgPicker) layout.immersiveBarOpen = false
   }, 3200)
 })
 
@@ -68,10 +72,23 @@ onBeforeUnmount(() => {
 
 // 打开输出浮窗后保持细条展开，关掉浮窗不动（用户可能还在看状态）
 watch(() => layout.immersivePeek, (v) => { if (v) layout.immersiveBarOpen = true })
+// 背景面板与细条同生共死：细条收起（点收起按钮 / Esc / 自动收起）时面板一并关掉，
+// 否则会留下一个孤零零挂在背景上的浮层
+watch(() => layout.immersiveBarOpen, (v) => { if (!v) layout.immersiveBgPicker = false })
+watch(() => layout.immersiveBgPicker, (v) => {
+  if (v) { layout.immersiveBarOpen = true; return }
+  // 面板刚关：给细条重新一段自动收起倒计时，避免面板开到一半正好撞上首次计时被一起收走
+  if (!layout.immersive || !layout.immersiveBarOpen) return
+  if (barTimer) { clearTimeout(barTimer); barTimer = null }
+  barTimer = setTimeout(() => {
+    if (!layout.immersivePeek && !layout.immersiveBgPicker) layout.immersiveBarOpen = false
+  }, 3200)
+})
 
 function onKeydown(e: KeyboardEvent) {
   if (e.key !== 'Escape') return
-  // 层级回退：输出浮窗 → 细条 → 退出沉浸
+  // 层级回退，与视觉叠放顺序一致：背景面板（压在工作输出之上）→ 工作输出 → 细条 → 退出沉浸
+  if (layout.immersiveBgPicker) { layout.immersiveBgPicker = false; return }
   if (layout.immersivePeek) { layout.immersivePeek = false; return }
   if (layout.immersiveBarOpen) { layout.immersiveBarOpen = false; return }
   layout.setImmersive(false)
@@ -80,6 +97,11 @@ function onKeydown(e: KeyboardEvent) {
 function exitImmersive() { layout.setImmersive(false) }
 function toggleBar() { layout.immersiveBarOpen = !layout.immersiveBarOpen }
 function openPeek() { layout.immersiveBarOpen = true; layout.immersivePeek = true }
+// 缩略图面板只从细条进入：细条收起时按钮不存在，所以这里顺手把细条拉开
+function toggleBgPicker() {
+  layout.immersiveBarOpen = true
+  layout.immersiveBgPicker = !layout.immersiveBgPicker
+}
 
 async function minimize() { try { await windowAPI.minimize() } catch { /* ignore */ } }
 async function toggleMax() {
@@ -113,6 +135,16 @@ async function closeWin() { try { await windowAPI.close() } catch { /* ignore */
         </span>
       </div>
       <div class="im-actions">
+        <button
+          class="im-btn"
+          :class="{ accent: pickerOpen }"
+          data-bg-picker-trigger
+          title="切换背景"
+          @click="toggleBgPicker"
+        >
+          <AppIcon name="image" size="14" />
+          <span>背景</span>
+        </button>
         <button class="im-btn" :class="{ accent: hasWork }" title="查看运行中的输出" @click="openPeek">
           <AppIcon name="message-square" size="14" />
           <span>工作输出</span>
@@ -139,6 +171,9 @@ async function closeWin() { try { await windowAPI.close() } catch { /* ignore */
         </template>
       </div>
     </div>
+
+    <!-- 背景切换面板（挂在细条下方） -->
+    <ImmersiveBgPicker v-if="pickerOpen && barOpen" />
 
     <!-- 状态徽标（细条收起时仍在） -->
     <div v-if="showChip" class="im-chip" title="点击查看运行输出" @click="openPeek">

@@ -7,7 +7,7 @@
  *   · 顶部 tab：跨会话聚合的所有运行单元（头像 + 名称 + 已运行时长）
  *   · 正文：复用 ChatBody（与对话区同一套 Markdown / viz 渲染）
  *   · 底部：停止该智能体 / 回到工作台
- *   · 头部可拖动，位置仅内存，关掉即忘
+ *   · 头部可拖动，右下角 / 右侧 / 下侧把手可拖拽调整大小；位置与尺寸都只存内存，关掉即忘
  */
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useConvStore, useLayoutStore } from '@/stores'
@@ -20,12 +20,19 @@ const { units, canvasWaiting } = useRunningUnits()
 
 const extAPI = (window as any).__extAPI__
 
-// —— 初始位置：贴右侧、顶栏下方；高度按窗口高度取 62%，限 300~640 ——
+// —— 初始位置：贴右侧、顶栏下方；默认宽度 460，高度按窗口高度取 62%，限 300~640 ——
+const MIN_W = 320
+const MIN_H = 240
+const DEFAULT_W = 460
+
 const pos = ref({
-  x: Math.max(12, window.innerWidth - 476),
+  x: Math.max(12, window.innerWidth - (DEFAULT_W + 16)),
   y: 62,
 })
-const height = ref(Math.min(640, Math.max(300, Math.round(window.innerHeight * 0.62))))
+const size = ref({
+  w: Math.min(DEFAULT_W, Math.max(MIN_W, window.innerWidth - 24)),
+  h: Math.min(640, Math.max(300, Math.round(window.innerHeight * 0.62))),
+})
 const panelRef = ref<HTMLElement | null>(null)
 
 const activeKey = ref<string>('')
@@ -72,10 +79,10 @@ function onDragStart(e: PointerEvent) {
   e.preventDefault()
 }
 function clampPos() {
-  const w = panelRef.value?.offsetWidth || 460
-  const h = panelRef.value?.offsetHeight || height.value
-  pos.value.x = Math.min(Math.max(6, pos.value.x), window.innerWidth - w - 6)
-  pos.value.y = Math.min(Math.max(40, pos.value.y), window.innerHeight - h - 6)
+  const w = size.value.w
+  const h = size.value.h
+  pos.value.x = Math.min(Math.max(6, pos.value.x), Math.max(6, window.innerWidth - w - 6))
+  pos.value.y = Math.min(Math.max(40, pos.value.y), Math.max(40, window.innerHeight - h - 6))
 }
 function onDragMove(e: PointerEvent) {
   if (!dragging) return
@@ -87,8 +94,107 @@ function onDragEnd() {
   dragging = false
   window.removeEventListener('pointermove', onDragMove)
 }
+
+// —— 尺寸拖拽：八向（上下左右四条边 + 四个角）——
+// 用「四条边」建模而不是「左上加宽高」：拖西/北边时左边与上边跟着走，
+// 对边钉住不动，等价于常见窗口的八向缩放手感。
+// 约束：最小 320×240；四边夹在视口内（左/右/下留 6px，上留 40px 让开沉浸控制条）。
+type ResizeDir = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw'
+let resizeDir: ResizeDir | '' = ''
+let resizeStart = { px: 0, py: 0, left: 0, top: 0, right: 0, bottom: 0 }
+
+const RESIZE_EDGE = 6
+const RESIZE_TOP_MIN = 40
+
+/** 把手清单：边框四条 + 四角，模板里 v-for 生成，避免八段重复标记 */
+const resizeHandles: { dir: ResizeDir; cls: string; title: string }[] = [
+  { dir: 'n', cls: 'pk-rs-n', title: '拖动调整高度' },
+  { dir: 's', cls: 'pk-rs-s', title: '拖动调整高度' },
+  { dir: 'e', cls: 'pk-rs-e', title: '拖动调整宽度' },
+  { dir: 'w', cls: 'pk-rs-w', title: '拖动调整宽度' },
+  { dir: 'ne', cls: 'pk-rs-ne', title: '拖动调整大小' },
+  { dir: 'nw', cls: 'pk-rs-nw', title: '拖动调整大小' },
+  { dir: 'se', cls: 'pk-rs-se', title: '拖动调整大小' },
+  { dir: 'sw', cls: 'pk-rs-sw', title: '拖动调整大小' },
+]
+
+function clampSize(w: number, h: number) {
+  const maxW = Math.max(MIN_W, window.innerWidth - pos.value.x - 8)
+  const maxH = Math.max(MIN_H, window.innerHeight - pos.value.y - 8)
+  return {
+    w: Math.min(Math.max(MIN_W, Math.round(w)), maxW),
+    h: Math.min(Math.max(MIN_H, Math.round(h)), maxH),
+  }
+}
+
+function onResizeStart(dir: ResizeDir, e: PointerEvent) {
+  // 别让把手上的 pointerdown 冒到头部拖动 / 背景面板的 outside-click
+  e.preventDefault()
+  e.stopPropagation()
+  resizeDir = dir
+  resizeStart = {
+    px: e.clientX, py: e.clientY,
+    left: pos.value.x, top: pos.value.y,
+    right: pos.value.x + size.value.w, bottom: pos.value.y + size.value.h,
+  }
+  // 指针捕获：面板外侧就是可交互背景的 iframe，指针一旦进去宿主就收不到
+  // pointermove，拖拽会「卡死」。捕获后事件始终回到把手本身。
+  try { (e.currentTarget as HTMLElement | null)?.setPointerCapture(e.pointerId) } catch { /* 不支持则退回 window 监听 */ }
+  window.addEventListener('pointermove', onResizeMove)
+  window.addEventListener('pointerup', onResizeEnd, { once: true })
+}
+
+function onResizeMove(e: PointerEvent) {
+  if (!resizeDir) return
+  const dx = e.clientX - resizeStart.px
+  const dy = e.clientY - resizeStart.py
+  const hasE = resizeDir.includes('e')
+  const hasW = resizeDir.includes('w')
+  const hasS = resizeDir.includes('s')
+  const hasN = resizeDir.includes('n')
+
+  let { left, top, right, bottom } = resizeStart
+  if (hasE) right += dx
+  if (hasW) left += dx
+  if (hasS) bottom += dy
+  if (hasN) top += dy
+
+  // 视口约束：先夹四条边，再按最小值回推被拖的那条边（对边保持不动）
+  left = Math.max(RESIZE_EDGE, left)
+  right = Math.min(right, window.innerWidth - RESIZE_EDGE)
+  top = Math.max(RESIZE_TOP_MIN, top)
+  bottom = Math.min(bottom, window.innerHeight - RESIZE_EDGE)
+
+  if (right - left < MIN_W) {
+    if (hasW) left = right - MIN_W
+    else right = left + MIN_W
+  }
+  if (bottom - top < MIN_H) {
+    if (hasN) top = bottom - MIN_H
+    else bottom = top + MIN_H
+  }
+
+  pos.value = { x: Math.round(left), y: Math.round(top) }
+  size.value = { w: Math.round(right - left), h: Math.round(bottom - top) }
+}
+
+function onResizeEnd() {
+  resizeDir = ''
+  window.removeEventListener('pointermove', onResizeMove)
+}
+
+// 窗口变小 / 从最大化还原时重新夹紧，避免面板被推到屏幕外
+function onWinResize() {
+  size.value = clampSize(size.value.w, size.value.h)
+  clampPos()
+}
+
+window.addEventListener('resize', onWinResize)
+
 onBeforeUnmount(() => {
   window.removeEventListener('pointermove', onDragMove)
+  window.removeEventListener('pointermove', onResizeMove)
+  window.removeEventListener('resize', onWinResize)
 })
 
 // —— 操作 ——
@@ -108,7 +214,11 @@ function backToWorkbench() {
 </script>
 
 <template>
-  <div ref="panelRef" class="peek" :style="{ left: pos.x + 'px', top: pos.y + 'px', height: height + 'px' }">
+  <div
+    ref="panelRef"
+    class="peek"
+    :style="{ left: pos.x + 'px', top: pos.y + 'px', width: size.w + 'px', height: size.h + 'px' }"
+  >
     <header class="pk-head" @pointerdown="onDragStart">
       <span class="pk-title">
         <AppIcon name="message-square" size="14" /> 运行输出
@@ -169,6 +279,20 @@ function backToWorkbench() {
         </button>
       </footer>
     </template>
+
+    <!-- 尺寸把手：上下左右四条边 + 四个角，右下角额外带斜线角标作为「可拖」的视觉提示 -->
+    <div
+      v-for="h in resizeHandles"
+      :key="h.dir"
+      class="pk-rs"
+      :class="h.cls"
+      :title="h.title"
+      @pointerdown="onResizeStart(h.dir, $event)"
+    >
+      <svg v-if="h.dir === 'se'" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+        <path d="M9 1 L1 9 M9 5 L5 9" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
+      </svg>
+    </div>
   </div>
 </template>
 
@@ -176,7 +300,7 @@ function backToWorkbench() {
 .peek {
   position: fixed;
   z-index: 8;
-  width: 460px;
+  /* 宽高由内联 style 提供（四边 / 四角均可拖拽调整），这里只兜一层视口上限 */
   max-width: calc(100vw - 24px);
   display: flex;
   flex-direction: column;
@@ -407,4 +531,30 @@ function backToWorkbench() {
   border-color: rgba(var(--accent-rgb), 0.4);
   color: rgb(var(--text-rgb));
 }
+
+/* —— 尺寸把手（八向）——
+   四条边是 5px 细热区、四角是 14px 小方块，都贴边但避开 16px 圆角；
+   边热区中段避开页脚按钮（按钮距边 10px），不会抢走按钮点击。 */
+.pk-rs { position: absolute; z-index: 2; }
+
+/* 边：上下 → ns-resize，左右 → ew-resize */
+.pk-rs-n { top: 0; left: 16px; right: 16px; height: 5px; cursor: ns-resize; }
+.pk-rs-s { bottom: 0; left: 16px; right: 16px; height: 5px; cursor: ns-resize; }
+.pk-rs-e { top: 16px; bottom: 16px; right: 0; width: 5px; cursor: ew-resize; }
+.pk-rs-w { top: 16px; bottom: 16px; left: 0; width: 5px; cursor: ew-resize; }
+
+/* 角：光标按对角线方向，右下角额外画斜线角标提示「这里能拖」 */
+.pk-rs-ne { top: 0; right: 0; width: 14px; height: 14px; cursor: ne-resize; }
+.pk-rs-nw { top: 0; left: 0; width: 14px; height: 14px; cursor: nw-resize; }
+.pk-rs-sw { bottom: 0; left: 0; width: 14px; height: 14px; cursor: sw-resize; }
+.pk-rs-se {
+  right: 0; bottom: 0; width: 16px; height: 16px;
+  display: flex; align-items: flex-end; justify-content: flex-end;
+  padding: 0 2px 2px 0;
+  cursor: nwse-resize;
+  color: rgba(var(--text-rgb), 0.38);
+  border-radius: 0 0 14px 0;
+  transition: color .15s, background .15s;
+}
+.pk-rs-se:hover { color: rgba(var(--text-rgb), 0.8); background: rgba(var(--surface-rgb), 0.1); }
 </style>

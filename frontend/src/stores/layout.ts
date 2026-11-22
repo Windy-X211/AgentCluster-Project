@@ -149,6 +149,8 @@ export const useLayoutStore = defineStore('layout', {
     immersiveBarOpen: false,
     // 沉浸态「运行输出」浮窗是否打开
     immersivePeek: false,
+    // 沉浸态「切换背景」面板是否展开（控制条「背景」按钮切换）
+    immersiveBgPicker: false,
     // 背景数据版本戳（仅内存）：设置页修改背景 manifest（如轮播间隔/变换方式）后 +1，
     // BackgroundLayer 监听它重新拉取列表，让改动无需切换背景即时生效
     bgStamp: 0,
@@ -231,12 +233,13 @@ export const useLayoutStore = defineStore('layout', {
       writeStore({ backgroundBlur: n })
     },
     // —— 沉浸模式 ——
-    // 进入：展开控制条（几秒后由 ImmersiveChrome 自动收起），关闭输出浮窗
+    // 进入：展开控制条（几秒后由 ImmersiveChrome 自动收起），关闭输出浮窗与背景面板
     // 退出：全部复位，背景恢复用户设定的不透明度/模糊度
     setImmersive(v: boolean) {
       this.immersive = !!v
       this.immersiveBarOpen = !!v
       this.immersivePeek = false
+      this.immersiveBgPicker = false
     },
     toggleImmersive() {
       this.setImmersive(!this.immersive)

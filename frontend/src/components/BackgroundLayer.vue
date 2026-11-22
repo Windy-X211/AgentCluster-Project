@@ -141,10 +141,12 @@ const iframeRef = ref<HTMLIFrameElement | null>(null)
 // 宿主文档仍可用 Esc 退出（用户点角落球时焦点会回到宿主）。
 watch([playable, () => current.value?.id], async ([p]) => {
   if (!p) return
+  // 沉浸态「切换背景」面板展开时不要抢焦点：iframe 与宿主不同源，焦点一旦进去
+  // 宿主就收不到 Esc，面板会关不掉。面板收起后用户点一下画面即回到游戏，
+  // 所以这里不必补焦点。
+  if (layout.immersiveBgPicker) return
   await nextTick()
-  const el = iframeRef.value
-  el?.focus()
-  try { el?.contentWindow?.focus() } catch { /* 沙箱内不可达时忽略 */ }
+  focusFrame()
 }, { immediate: true })
 
 function focusFrame() {
