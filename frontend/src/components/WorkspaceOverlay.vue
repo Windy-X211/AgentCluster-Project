@@ -134,6 +134,8 @@
         </template>
         <div class="ws-ctx-item" @click="actRename"><AppIcon name="pencil" /> 重命名</div>
         <div class="ws-ctx-item" @click="actCopyPath" title="复制绝对路径到系统剪贴板"><AppIcon name="link" /> 复制文件地址</div>
+        <div class="ws-ctx-item" @click="actOpenExplorer"
+             title="在资源管理器中打开：文件选中所在目录，目录直接打开"><AppIcon name="folder-open" /> 在资源管理器中打开</div>
         <div class="ws-ctx-divider" />
         <div class="ws-ctx-item danger" @click="actDelete"><AppIcon name="trash-2" /> 删除（进入回收站）</div>
       </template>
@@ -661,6 +663,16 @@ function actRun() {
   const row = ctxMenu.value?.row
   closeCtx()
   if (row && !row.is_dir) runFile(row)
+}
+async function actOpenExplorer() {
+  const row = ctxMenu.value?.row
+  closeCtx()
+  if (!row) return
+  try {
+    await api.canvases.fileExplorer(cid(), row.path)
+  } catch (e: any) {
+    alert('打开资源管理器失败：' + (e?.message || e))
+  }
 }
 function actPreview() {
   const row = ctxMenu.value?.row
