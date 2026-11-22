@@ -265,7 +265,10 @@ dependencies:
 
 脚本自身要求：
 
-- **幂等**：已装好就立即返回（检查自己的 marker，如 `.setup_ok`），不要重复创建 venv。
+- **幂等，且判据是"真实状态"而不是 marker**：先做真实自检（导入关键包 / 校验版本），
+  通过就直接返回并**补写** marker；不通过才建 venv、装依赖。
+  只看 marker 会踩两个坑：老安装、手工装的现成环境**没有 marker 但完全可用**（会被误判成
+  "未安装"，用户点了安装又要白装一遍）；装了半截却残留 marker 则会误判"已就位"。
 - **只写自己的 target 目录**：不要碰插件源码、不要写系统目录。
 - **进度用 JSON 行**：`--json` 模式下每行输出一个对象，系统逐行解析并转成进度：
 
@@ -276,7 +279,7 @@ dependencies:
 ```
 
   非 JSON 行会被当作日志收集（前端最多展示 80 行），不会打断进度解析。
-- **只有真正装完才写 marker**：装一半就写 marker 会让系统误判"已就位"。
+- **只有真正装完才写 marker**：装完再自检一次，通过才写；仍不可用就非 0 退出并说明原因。
 
 最小自举脚本骨架：
 
@@ -294,24 +297,32 @@ def emit(stage, pct, message=""):
     if JSON:
         print(json.dumps({"stage": stage, "pct": pct, "message": message}, ensure_ascii=False), flush=True)
 
-def ready() -> bool:
-    """幂等判定：marker 在 且 关键包能 import"""
-    if not MARKER.exists():
-        return False
-    code = "import requests, numpy"
+def ready() -> tuple[bool, str]:
+    """幂等判定：不看 marker，直接做真实自检（关键包能不能 import）"""
     py = TARGET / "Scripts" / "python.exe" if os.name == "nt" else TARGET / "bin" / "python"
-    return subprocess.run([str(py), "-c", code], capture_output=True).returncode == 0
+    if not py.exists():
+        return False, "venv 不存在"
+    r = subprocess.run([str(py), "-c", "import requests, numpy"], capture_output=True, text=True)
+    return (r.returncode == 0), (r.stderr or "").strip()[-160:]
 
 def main():
-    if ready():
+    ok, why = ready()
+    if ok:
+        if not MARKER.exists():          # 老环境/手工装：补写标记，别重装
+            MARKER.write_text("ok", encoding="utf-8")
         emit("done", 100, "已就绪，跳过")
         return 0
-    MARKER.unlink(missing_ok=True)                      # 半残则重装
+    MARKER.unlink(missing_ok=True)       # 半残则重装
+    emit("check", 2, "自检未通过：" + why)
     emit("venv", 10, "创建虚拟环境")
     subprocess.run([sys.executable, "-m", "venv", str(TARGET)], check=True)
     py = TARGET / "Scripts" / "python.exe" if os.name == "nt" else TARGET / "bin" / "python"
     emit("pip", 20, "安装依赖")
     subprocess.run([str(py), "-m", "pip", "install", "-r", str(HERE / "requirements-tts.txt")], check=True)
+    ok, why = ready()                    # 装完再自检，通过才写 marker
+    if not ok:
+        emit("failed", 100, "安装后仍不可用：" + why)
+        return 1
     MARKER.write_text("ok", encoding="utf-8")
     emit("done", 100, "已就绪")
     return 0
@@ -488,6 +499,7 @@ dependencies:
 | 依赖安装失败但插件还在 | 依赖检测失败不会阻止加载 | 在 tool.py 的 run() 里 try-except 返回 error |
 | 依赖提示一直出现 | external 下载提示只会打印一次 | 重启程序会重置提示缓存 |
 | 插件显示"未就绪 / 依赖异常" | 必需 `assets` 的 marker 不存在 | 能力管理 → 依赖安装 → 安装此插件；或按 README 手动放目录后补齐 marker |
+| 目录里文件都在，面板却写"未安装（不影响主功能）" | 老环境/手工装的资产**没有 marker**，而宿主只认 marker | 点一次"安装此项"：自举脚本先做真实自检，通过就只补写 marker（秒回，不会重装几百 MB） |
 | 市场装完点"补装依赖"没反应 | 资产服务器不可达 / sha256 不符 | 看任务日志（`/commands/dependencies/job/<id>`），确认 `url` 与 Release 附件一致 |
 | 每次启动都提示要下载 | 上次装到一半就中断（marker 被写了） | 删掉 target 目录与 marker 重装；自举脚本只在真正成功后写 marker |
 | 分享插件后泄露邮箱/授权码 | 敏感配置误存进插件文件夹 | 按第 9 节把配置移到用户级目录（`%LOCALAPPDATA%\AgentCluster\userdata\`），并从插件目录清除残留的 `*config*.json` |
