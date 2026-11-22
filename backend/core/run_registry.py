@@ -17,7 +17,7 @@ import copy
 import time
 from collections import deque
 
-from core.store import get_by as _get_by
+from core.store import get_by as _get_by, upsert_async, upsert
 
 # 事件缓冲上限（行）：一次长任务的 T:/RN: 增量行远达不到这个量级，仅作内存保险
 BUF_MAX = 200000
@@ -278,6 +278,15 @@ def _on_session_children_done(session: RunSession) -> None:
     # 所有任务都结束了，清理
     session.push("DONE\n")
     session.ended_at = time.time()
+    # 兜底落库：与 pump finally 同语义，释放内存前先把共享会话已累积的消息写盘，
+    # 避免全停（父 + child 均被取消）路径下刷新后只剩用户消息。
+    # 本回调为同步 done_callback，只能走同步 upsert。
+    try:
+        _live = peek_live_conv(session.conv_id)
+        if _live:
+            upsert("conversations", _live)
+    except Exception:
+        pass
     _release_live_conv(session.conv_id)
     _cleanup()
 
@@ -315,6 +324,16 @@ async def _pump(session: RunSession, conv_id: int, agent: dict, content: str, mo
         if session.child_tasks and any(not ct.done() for ct in session.child_tasks):
             # 不设 ended_at、不 push DONE，等 _on_session_children_done 回调
             return
+        # 兜底落库：无论正常结束 / 显式停止 / 异常退出，先把共享会话里本轮已累积的
+        # 消息写盘，再释放内存对象。否则 _release_live_conv 丢弃内存后，刷新从磁盘
+        # 读取会只剩 send 端点落盘的用户消息，智能体回复与工具卡片全部消失。
+        # 正常路径 inner 末尾已 upsert，此处重复写同一份为幂等。
+        try:
+            _live = peek_live_conv(conv_id)
+            if _live:
+                await upsert_async("conversations", _live)
+        except Exception:
+            pass
         if not session.saw_done:
             session.push("DONE\n")  # 异常/取消路径兜底，保证订阅者总能收到结束标记
         session.ended_at = time.time()

@@ -5,6 +5,15 @@ import asyncio
 import threading
 import traceback
 import zlib
+
+# Windows 控制台默认 GBK：模型/工具输出可能含 −(U+2212) 等 GBK 无法编码字符，
+# print 到 stdout/stderr 会抛 UnicodeEncodeError 打断整轮运行。统一重配为 UTF-8 + 替换兜底。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 from fastapi import FastAPI, Request, UploadFile, File, HTTPException, Form
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.datastructures import Headers, MutableHeaders
@@ -551,44 +560,28 @@ def storage_delete_source(payload: dict):
     return {"ok": True, **result}
 
 
-# ---- 文件浏览器（限定允许根目录内，防路径穿越）----
+# ---- 文件浏览器（不设访问根目录白名单：由用户自行判断文件安全性，后端仅做路径规范化）----
 from pathlib import Path as _P
 
-
-# 允许读取的根：AppData 数据目录 + 进程工作区（插件截图保存地）+ 临时截图兜底目录
+# 进程工作区 / 临时截图兜底目录（保留给相对路径解析与图片回退查找使用）
 _WORKSPACE_ROOT = _P.cwd().resolve()
 _TEMP_SHOT_ROOT = _P.home() / "AppData" / "Local" / "Temp" / "agentcluster_screenshots"
 
 
 def _safe_resolve(path_str: str) -> _P:
-    """解析路径，确保在允许的根（AppData ROOT / 进程工作区 / 临时截图目录）内。返回 Path 对象。"""
-    import core.store as _store
-    p = _P(path_str).resolve()
-    allowed = (_store.ROOT.resolve(), _WORKSPACE_ROOT, _TEMP_SHOT_ROOT.resolve())
-    for root in allowed:
-        try:
-            p.relative_to(root)
-            return p
-        except ValueError:
-            continue
-    from fastapi import HTTPException
-    raise HTTPException(403, f"path 超出允许范围：{path_str}")
+    """规范化并解析本地路径，不再做根目录白名单校验。
 
-
-def _is_under(p: _P, root: _P) -> bool:
-    try:
-        p.relative_to(root)
-        return True
-    except ValueError:
-        return False
+    访问范围由用户自行判断、自行负责；此处只负责把相对路径锚定到进程工作目录、
+    折叠 `..` 等得到规范绝对路径。不存在/无权限等问题交由后续文件操作报错。
+    """
+    return _P(path_str).resolve()
 
 
 def _collect_workdir_roots() -> list[_P]:
-    """收集所有画布 workdir + 会话级 workdir + 全局 default_workdir，供 /api/fs/image 放行工作区图片。
+    """收集所有画布 workdir + 会话级 workdir + 全局 default_workdir。
 
-    智能体常把图片生成在画布工作区里（如 PPT 导出的 qa_png/overview.png），
-    这些路径不在 _safe_resolve 的固定允许根内，缩略图走 /api/fs/image 加载时需放行。
-    会话可携带自己的工作区（与画布不同），同样需要放行。
+    供 /api/fs/image 解析模型给出的相对图片路径（如 tyut_img/campus1.jpg）：
+    相对路径先在这些工作区根内逐个查找命中文件，未命中再按进程 cwd 解析。
     """
     roots: list[_P] = []
     try:
@@ -739,35 +732,30 @@ _IMG_EXT_MIME = {
 def fs_image(path: str = ""):
     """读取本地图片文件并以字节流返回（供 <img> 展示，如 browser_control 的 share 截图）。
 
-    路径安全：绝对路径放行任意本地位置（如用户图片目录 AI_Gallery），
-    仅靠下方图片扩展名白名单限制（只读不写、仅图片 MIME）；
-    相对路径仍限定在 AppData ROOT / 进程工作区 / 临时截图目录 / 画布·会话工作区内解析。
+    不设访问根目录白名单（由用户自行判断安全性），仅靠下方图片扩展名白名单
+    限制 MIME（只读不写、仅图片）；相对路径先在各工作区根内查找命中文件，
+    未命中再按进程工作目录解析。
     """
     if not path:
         from fastapi import HTTPException
         raise HTTPException(400, "path required")
-    try:
+    p = _P(path)
+    if p.is_absolute():
         fp = _safe_resolve(path)
-    except Exception:
-        p = _P(path).resolve()
-        if not _P(path).is_absolute():
-            # 相对路径（模型常给 workdir 内相对引用，如 tyut_img/campus1.jpg）
-            # → 逐个工作区根尝试拼接，命中文件才放行
-            roots = _collect_workdir_roots()
-            hit = False
-            for r in roots:
-                try:
-                    cand = (r / path).resolve()
-                except Exception:
-                    continue
-                if cand.is_file():
-                    p = cand
-                    hit = True
-                    break
-            if not hit:
-                from fastapi import HTTPException
-                raise HTTPException(403, f"相对路径未命中任何工作区：{path}")
-        fp = p
+    else:
+        # 相对路径（模型常给 workdir 内相对引用，如 tyut_img/campus1.jpg）
+        # → 逐个工作区根尝试拼接，命中文件才采用；都未命中再按进程 cwd 解析
+        fp = None
+        for r in _collect_workdir_roots():
+            try:
+                cand = (r / path).resolve()
+            except Exception:
+                continue
+            if cand.is_file():
+                fp = cand
+                break
+        if fp is None:
+            fp = _safe_resolve(path)
     if not fp.is_file():
         from fastapi import HTTPException
         raise HTTPException(404, f"文件不存在：{path}")

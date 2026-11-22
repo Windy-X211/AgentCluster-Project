@@ -4831,7 +4831,7 @@ defineExpose({ viewportRef, computeNodeBbox })
                 <div class="b-think">
                   <span class="b-think-icon"><AppIcon name="brain" /></span>
                   <span class="b-think-text">{{ cyclicWindow(chunk.text || '', 50) }}</span>
-                  <span class="b-think-cursor">▌</span>
+                  <span v-if="chunk.streaming" class="b-think-cursor">▌</span>
                 </div>
               </template>
               <template v-else-if="chunk.kind === 'call'">
@@ -5470,7 +5470,7 @@ defineExpose({ viewportRef, computeNodeBbox })
 
 /* —— 气泡内工具行（和对话界面 tr-pill 同样式） —— */
 .b-tool-row {
-  display: flex; align-items: center; gap: 5px; padding: 3px 8px;
+  display: flex; align-items: center; gap: 5px; padding: 3px 8px; max-width: 100%;
   border-radius: 8px; background: rgba(var(--shadow-rgb), 0.12);
   border: 1px solid rgba(var(--surface-rgb), 0.08);
   font-size: calc(11px * var(--font-scale)); color: rgba(var(--text-rgb), 0.85); user-select: none;
@@ -5478,11 +5478,11 @@ defineExpose({ viewportRef, computeNodeBbox })
 .b-tool-row.running {
   border-color: rgba(var(--accent-rgb), 0.55); background: rgba(var(--accent-rgb), 0.1); color: var(--accent-light);
 }
-.b-tool-icon { width: 12px; text-align: center; font-size: calc(11px * var(--font-scale)); transition: transform .3s; }
+.b-tool-icon { width: 12px; flex-shrink: 0; text-align: center; font-size: calc(11px * var(--font-scale)); transition: transform .3s; }
 .b-tool-icon.spinning { display: inline-block; animation: tiSpin .8s linear infinite; }
 @keyframes tiSpin { to { transform: rotate(360deg); } }
-.b-tool-label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
-.b-tool-fn { color: var(--success-light); font-size: calc(10px * var(--font-scale)); font-family: Consolas, monospace; max-width: 100px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: middle; flex-shrink: 0; }
+.b-tool-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.b-tool-fn { color: var(--success-light); font-size: calc(10px * var(--font-scale)); font-family: Consolas, monospace; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: middle; flex-shrink: 0; }
 .b-tool-status-text { font-size: calc(10px * var(--font-scale)); opacity: .65; flex-shrink: 0; }
 
 /* —— 气泡内 Markdown —— */

@@ -890,7 +890,7 @@ function rowIsPy(row: any) { return !!row && isPyFile(row.name || '') }
 // "运行程序"类扩展名（与后端 workspace.RUN_EXTS 对齐）：双击/右键仍走运行或系统打开
 const PROGRAM_EXTS = new Set([
   'py', 'pyw', 'js', 'mjs', 'cjs', 'ts', 'tsx', 'sh', 'bash', 'bat', 'cmd',
-  'ps1', 'psm1', 'html', 'htm', 'exe', 'msi', 'jar', 'vbs', 'wsf',
+  'ps1', 'psm1', 'exe', 'msi', 'jar', 'vbs', 'wsf',
 ])
 
 /** 是否为可用内置查看器预览的"非运行程序"文件 */
@@ -1474,4 +1474,17 @@ function peopleTitle(row: any) {
 .wt-card-tag { margin-top: 5px; font-size: calc(10px * var(--font-scale)); color: var(--red-ink); }
 .wt-card-tag.ok { color: var(--green-ink); }
 .wt-card-tag.warn { color: #ffd18a; }
+</style>
+
+<style>
+/* 科技白主题：编辑器 / 控制台 / 重命名输入框不使用深色灰底，改为近白或浅冷蓝 */
+html[data-theme="tech-white"] .ws-editor-text,
+html[data-theme="tech-white"] .ws-console-input input,
+html[data-theme="tech-white"] .ws-rename-input { background: #ffffff; }
+html[data-theme="tech-white"] .ws-editor-text,
+html[data-theme="tech-white"] .ws-console-input input { border-color: rgba(var(--surface-rgb), 0.18); }
+html[data-theme="tech-white"] .ws-console-output {
+  background: rgba(var(--surface-rgb), 0.08);
+  border-color: rgba(var(--surface-rgb), 0.16);
+}
 </style>

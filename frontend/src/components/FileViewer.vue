@@ -50,6 +50,9 @@
 
         <iframe v-else-if="kind === 'pdf' && src && !err" class="fv-frame" :src="src" title="PDF 预览"></iframe>
 
+        <iframe v-else-if="kind === 'html' && src && !err" class="fv-frame fv-html-frame" :src="src"
+                title="HTML 预览" referrerpolicy="no-referrer"></iframe>
+
         <template v-else-if="err">
           <div class="fv-hint err">{{ err }}</div>
           <div class="fv-fail">
@@ -190,12 +193,13 @@ function extOf(name: string): string {
   return i > 0 ? name.slice(i + 1).toLowerCase() : ''
 }
 
-type Kind = 'image' | 'pdf' | 'md' | 'text' | 'sheet' | 'office' | 'pptx' | 'unsupported'
+type Kind = 'image' | 'pdf' | 'html' | 'md' | 'text' | 'sheet' | 'office' | 'pptx' | 'unsupported'
 
 function kindOf(name: string): Kind {
   const e = extOf(name)
   if (IMAGE_EXTS.has(e)) return 'image'
   if (e === 'pdf') return 'pdf'
+  if (e === 'html' || e === 'htm') return 'html'
   if (e === 'md') return 'md'
   if (e === 'pptx') return 'pptx'
   if (OFFICE_EXTS.has(e)) return 'office'
@@ -206,12 +210,13 @@ function kindOf(name: string): Kind {
 
 const kind = computed<Kind>(() => (props.file ? kindOf(props.file.name) : 'text'))
 const ext = computed(() => extOf(props.file?.name || ''))
-const editable = computed(() => kind.value === 'md' || kind.value === 'text')
+const editable = computed(() => kind.value === 'md' || kind.value === 'text' || kind.value === 'html')
 const sizeText = computed(() => formatSize(props.file?.size || 0))
 const icon = computed(() => {
   const e = ext.value
   if (IMAGE_EXTS.has(e)) return '🖼'
   if (e === 'pdf') return '📕'
+  if (e === 'html' || e === 'htm') return '🌐'
   if (e === 'md') return '📝'
   if (SHEET_EXTS.has(e)) return '📊'
   if (e === 'docx' || e === 'doc') return '📘'
@@ -382,9 +387,14 @@ async function load() {
   loading.value = true
   loadingText.value = k === 'office' ? '正在调用 Office 转换为 PDF…（首次约几秒）' : '加载中…'
   try {
-    if (k === 'md' || k === 'text') {
+    if (k === 'md' || k === 'text' || k === 'html') {
       text.value = await readText(cid, f.path)
       if (g !== loadGen) return
+      if (k === 'html') {
+        src.value = cid != null
+          ? api.canvases.fileRawUrl(cid, f.path, f.mtime)
+          : api.fs.rawUrl(f.path, f.mtime)
+      }
       if (mode.value === 'edit') await nextTick(() => editEl.value?.focus())
     } else if (k === 'sheet') {
       const buf = cid != null ? await api.canvases.fileRaw(cid, f.path) : await api.fs.raw(f.path)
@@ -536,7 +546,7 @@ watch(
   () => props.file,
   (f) => {
     if (!f) { cleanupAll(); return }
-    mode.value = f.mode === 'edit' && (kindOf(f.name) === 'md' || kindOf(f.name) === 'text') ? 'edit' : 'preview'
+    mode.value = f.mode === 'edit' && ['md', 'text', 'html'].includes(kindOf(f.name)) ? 'edit' : 'preview'
     load()
   },
 )
@@ -614,6 +624,7 @@ async function openSystem() {
 
 const footHint = computed(() => {
   if (mode.value === 'edit') return 'Ctrl+Enter 保存 · Esc 关闭 · 编辑与预览在同一窗口切换'
+  if (kind.value === 'html') return 'HTML 内置预览 · 相对/外链资源需随文件可达 · Esc 关闭'
   return '拖动标题栏移动 · 拖动窗口边缘调整大小 · Esc 关闭'
 })
 
@@ -900,7 +911,7 @@ onBeforeUnmount(() => {
   max-width: 320px; overflow: hidden; text-overflow: ellipsis;
 }
 .fv-table th { background: rgba(var(--accent-rgb), 0.16); position: sticky; top: 0; font-weight: 600; }
-.fv-table tbody tr:nth-child(even) { background: rgba(var(--surface-rgb), 0.03); }
+/* 正文行统一底色，不做隔行变色 */
 
 /* docx 回退 / pptx 回退 文本 */
 .fv-doc { font-size: calc(13px * var(--font-scale)); line-height: 1.7; }
@@ -966,6 +977,22 @@ onBeforeUnmount(() => {
 .fv-md table { border-collapse: collapse; margin: 10px 0; display: block; overflow-x: auto; }
 .fv-md th, .fv-md td { border: 1px solid rgba(var(--surface-rgb), 0.18); padding: 5px 10px; font-size: calc(12.5px * var(--font-scale)); }
 .fv-md th { background: rgba(var(--surface-rgb), 0.07); font-weight: 600; }
-.fv-md tbody tr:nth-child(even) { background: rgba(var(--surface-rgb), 0.03); }
+/* 正文行统一底色，不做隔行变色 */
 .fv-md input[type="checkbox"] { margin-right: 6px; }
+
+/* 科技白主题：内置预览/编辑器内不使用深色灰底，代码块与行内代码改为近白浅冷蓝，编辑框/PDF 框用纯白 */
+html[data-theme="tech-white"] .fv-md pre {
+  background: rgba(var(--surface-rgb), 0.08);
+  border-color: rgba(var(--surface-rgb), 0.16);
+}
+html[data-theme="tech-white"] .fv-md code {
+  background: rgba(var(--surface-rgb), 0.07);
+  border-color: rgba(var(--surface-rgb), 0.14);
+}
+html[data-theme="tech-white"] .fv-md th { background: rgba(var(--surface-rgb), 0.10); }
+html[data-theme="tech-white"] .fv-edit {
+  background: #ffffff;
+  border-color: rgba(var(--surface-rgb), 0.18);
+}
+html[data-theme="tech-white"] .fv-frame { background: #ffffff; }
 </style>

@@ -13,6 +13,10 @@
   A2A:<envelope json>     A2A 消息信封（前端插入信封卡片，新开流式消息）
   DONE                    结束
 
+  行级发言方（并行并发归属）：T:/RN:/TS:/TD:/C:/R:/F:/E: 可带可选首段
+  `<agent_id>|`，即 `<PREFIX>:<agent_id>|<payload>`；前端优先按行内 agent_id
+  归属气泡，缺失时回落最近一条 SPEAK: 的发言者。旧格式（无首段整数）完全兼容。
+
   ⚠️ 行协议用 \n 做分隔符，因此 T:/RN: 等载荷文本中的 \n 必须在 yield 前用
      _esc 转义为 \\n，前端收到后用 _unesc 还原。
 """
@@ -62,6 +66,32 @@ def _esc(s: str) -> str:
     """转义行协议载荷中的换行符，避免 payload 内的 \\n 破坏行分隔。
     同时转义 \\ 为 \\\\，还原时可唯一反解。"""
     return s.replace('\\', '\\\\').replace('\n', '\\n').replace('\r', '\\r')
+
+
+# 携带行级发言方的输出行前缀；SPEAK:/A2A:/DONE:/STOP:/RESET:/CX:/SUB:/I:/P:/心跳等
+# 信封/控制/绑定类行不打标（发言方由信封字段或既有规则解析）。
+_TAGGED_PREFIXES = ("RN:", "TS:", "TD:", "T:", "C:", "R:", "F:", "E:")
+
+
+def _tag_stream_line(line: str, agent_id) -> str:
+    """给输出行附加行级发言方：`<PREFIX>:<agent_id>|<payload>`。
+
+    - 仅处理 _TAGGED_PREFIXES 列出的正文/思考/工具调用/结果/收尾/错误行；
+      其余协议行原样透传。
+    - 已带行级 id（新版本子级接力透传上来的行）不重复打标。
+    - agent_id 为空、或首段不是整数时原样返回（兼容旧协议：前端回落当前发言者）。
+    """
+    if agent_id is None or not line:
+        return line
+    for p in _TAGGED_PREFIXES:
+        if line.startswith(p):
+            body = line[len(p):]
+            sep = body.find("|")
+            head = body[:sep] if sep >= 0 else body
+            if re.fullmatch(r"-?\d+", head or ""):
+                return line  # 已带行级标签，避免重复注入
+            return f"{p}{agent_id}|{body}"
+    return line
 
 
 class _TDEmitter:
@@ -272,6 +302,9 @@ class _NamePrefixScanner:
 # ===== 分层自适应循环参数 =====
 MAX_VERIFY_RETRIES = 3    # 验证器不通过时，最多让模型修正几轮
 FAST_PATH_NO_TOOLS = False # 快通道也允许使用工具（与慢通道一致注入 tools + tool_choice=auto）
+# 工具级循环检测：同一工具+相同参数连续重复多少轮 → 软纠错 / 强制结束
+TOOL_LOOP_SOFT_STREAK = 3
+TOOL_LOOP_HARD_STREAK = 5
 
 # ===== A2A 消息接力参数 =====
 A2A_MAX_RELAY_DEPTH = 6   # 消息接力（cluster.send_message / 自动回复）允许的最大 relay 深度；
@@ -714,6 +747,58 @@ def _history_llm_entry(m, mode: str, speaker_names: dict, self_agent_id=None) ->
     return entry
 
 
+def _build_history_entries(raw_msgs: list, mode: str, speaker_names: dict,
+                           self_agent_id: int | None) -> list[dict]:
+    """落库历史 → 可回灌 LLM 的 entry 列表（含双向配对防护）。
+
+    - 正向：assistant.tool_calls 之后必须紧跟同 id 的 tool 结果；孤立 tool 结果丢弃。
+    - 反向（悬空 tool_call）：assistant 带 tool_calls 但后续没有配对 tool 结果
+      （运行中断 / 工具执行未落库）→ 剥掉其 tool_calls 降级为纯文本，避免把
+      结构非法的 messages 发给上游触发 400/502。
+    """
+    entries: list[dict] = []
+    pending: dict | None = None          # 等待 tool 结果配对的 assistant entry
+    pending_ids: set[str] = set()
+
+    def _flush_pending(drop_calls: bool) -> None:
+        nonlocal pending, pending_ids
+        if pending is None:
+            return
+        if drop_calls:
+            pending.pop("tool_calls", None)
+        entries.append(pending)
+        pending = None
+        pending_ids = set()
+
+    for m in raw_msgs:
+        entry = _history_llm_entry(m, mode, speaker_names, self_agent_id)
+        if entry is None:
+            continue
+        role = entry.get("role")
+        if role == "assistant" and entry.get("tool_calls"):
+            # 上一条 assistant 若仍悬空，先按纯文本落掉
+            _flush_pending(True)
+            pending = entry
+            pending_ids = {
+                tc.get("id", "") for tc in (entry["tool_calls"])
+                if isinstance(tc, dict) and tc.get("id")
+            }
+        elif role == "tool":
+            tid = entry.get("tool_call_id") or ""
+            if pending is not None and tid in pending_ids:
+                pending_ids.discard(tid)
+                if not pending_ids:
+                    _flush_pending(False)  # 全部配对成功 → 保留原始 tool_calls
+                entries.append(entry)
+            # 孤立 tool 结果（前面没有对应 assistant.tool_calls）→ 丢弃
+        else:
+            # 中间插入 user/system 等消息 → 上一条 assistant 的 tool_call 失效，剥掉
+            _flush_pending(True)
+            entries.append(entry)
+    _flush_pending(True)
+    return entries
+
+
 def _max_tool_rounds(agent: dict | None = None) -> int:
     """工具调用最大轮数：智能体自定义 > 全局 settings.max_tool_rounds > 默认 50（最小 1）。"""
     try:
@@ -1126,6 +1211,30 @@ def _system_prompt(agent: dict, tools: list, cluster_context: str = "", canvas_i
     return prompt
 
 
+_WF_NAME_PREFIXES = ("plan", "spec", "goal")
+
+
+def _normalize_tool_name(name: str) -> str:
+    """把上游编码名（下划线）还原为内部点号名；已是内部名则原样返回。
+
+    上游网关要求 function.name 不含点号，发送前编码为下划线；个别路径（伪协议
+    解析 / 历史脏数据）返回的名字没被还原，这里在分发前统一兜底。
+    """
+    if not name or "." in name:
+        return name
+    head, sep, rest = name.partition("_")
+    if sep and head in _WF_NAME_PREFIXES:
+        return f"{head}.{rest}"
+    try:
+        from core.commands import COMMAND_META
+        for orig in COMMAND_META:
+            if _encode_tool_name(orig) == name:
+                return orig
+    except Exception:
+        pass
+    return name
+
+
 def _execute_tool(name: str, arguments: dict,
                   conv_id: int | None = None,
                   tool_call_id: str | None = None,
@@ -1136,6 +1245,7 @@ def _execute_tool(name: str, arguments: dict,
 
     conv_id / tool_call_id / agent_id 可选：传入时在执行前注入 commands.BACKUP_CTX，
     让 file.* 写/删命令自动做快照备份。"""
+    name = _normalize_tool_name(name)
     import re
 
     def _fix_bare_identifiers(raw: str) -> str:
@@ -1186,7 +1296,7 @@ def _execute_tool(name: str, arguments: dict,
         try:
             arguments = _sanitize_tool_arguments(name, arguments or {})
             # —— 工作流工具拦截：plan.*/spec.*/goal.* → 派发到 run_workflow_tool ——
-            _wf_prefix = name.split(".", 1)[0]
+            _wf_prefix = name.split(".", 1)[0].split("_", 1)[0]
             if _wf_prefix in ("plan", "spec", "goal"):
                 return run_workflow_tool(name, arguments or {}, conv_id or 0, agent_id or 0)
             if name in COMMAND_META:
@@ -1748,13 +1858,13 @@ async def agent_reply(conversation_id: int, agent: dict, user_input: str, mode: 
     try:
         try:
             async for line in _agent_reply_inner(conversation_id, agent, user_input, mode, canvas, turn, is_relay):
-                yield line
+                yield _tag_stream_line(line, agent.get("id"))
         except Exception as e:
             # 兜底：_agent_reply_inner 里如果有漏网异常（非 chat 层，比如 upsert 失败），
             # 也要把错误传出去 + DONE，保证 SSE 流正常结束
             import traceback as _tb
             print(f"[agent_runtime] _agent_reply_inner 漏网异常: {e}\n{_tb.format_exc()}", flush=True)
-            yield f"E:❌ 运行时异常：{e}\n"
+            yield _tag_stream_line(f"E:❌ 运行时异常：{e}\n", agent.get("id"))
             yield "DONE\n"
     finally:
         _stop_event.set()
@@ -1845,27 +1955,8 @@ async def _agent_reply_inner(conversation_id: int, agent: dict, user_input: str,
     # 历史配对防护：只回灌「assistant.tool_calls 之后紧跟的 tool 结果」。
     # 旧会话可能留下没有 assistant.tool_calls 的孤立 tool 消息（快通道旧缺陷 / 手工删改），
     # 这类消息不能进入 LLM 上下文，否则模型会看到“工具已执行但自己没发过调用”的假历史。
-    _history_tool_ids: set[str] = set()
-    for m in agent_view(conv, agent.get("id")):
-        # a2a 信封只用于前端展示，不进 LLM 历史（未知 role 会被接口拒绝）；
-        # tool role / tool_calls 历史也要带上 —— 转换规则见 _history_llm_entry
-        entry = _history_llm_entry(m, mode, speaker_names, agent.get("id"))
-        if entry is None:
-            continue
-        if entry.get("role") == "assistant":
-            _history_tool_ids = {
-                tc.get("id", "") for tc in (entry.get("tool_calls") or [])
-                if isinstance(tc, dict) and tc.get("id")
-            }
-        elif entry.get("role") == "tool":
-            tc_id = entry.get("tool_call_id") or ""
-            if tc_id not in _history_tool_ids:
-                continue
-            _history_tool_ids.discard(tc_id)
-        else:
-            # tool 结果必须紧跟在带 tool_calls 的 assistant 之后；
-            # 中间插入 user/system 等消息时，旧 tool_call_id 不再有效。
-            _history_tool_ids.clear()
+    for entry in _build_history_entries(agent_view(conv, agent.get("id")),
+                                        mode, speaker_names, agent.get("id")):
         messages.append(entry)
     messages.append({"role": "user", "content": user_input})
     # 本轮用户消息的引用：快通道在其末尾动态附加 <continue> 续跑提示（仅本次请求的
@@ -1910,7 +2001,8 @@ async def _agent_reply_inner(conversation_id: int, agent: dict, user_input: str,
             if parent_session is not None:
                 parent_session.push("STOP\n")
         except Exception as e:
-            err_line = f"RN:（接收方 {tgt.get('name', '?')} 异常：{e}）\n"
+            err_line = _tag_stream_line(
+                f"RN:（接收方 {tgt.get('name', '?')} 异常：{e}）\n", tgt.get("id"))
             if parent_session is not None:
                 parent_session.push(err_line)
         finally:
@@ -2079,12 +2171,16 @@ async def _agent_reply_inner(conversation_id: int, agent: dict, user_input: str,
                     args = {}
                 # 权限闸门 + 执行（manual 模式先发 P: 确认行，spawn 走 SUB: 事件流）
                 _gated_out: dict = {}
-                async for _gl in _exec_tool_gated(tc["id"], tc["name"], args, _gated_out,
-                                                  conv_id=conversation_id,
-                                                  agent_id=agent.get("id"),
-                                                  call_ts=_TC_CALL_MONO.pop(tc["id"], None)):
-                    yield _gl
-                result = _gated_out.get("result") or {"ok": False, "error": "工具执行异常"}
+                try:
+                    async for _gl in _exec_tool_gated(tc["id"], tc["name"], args, _gated_out,
+                                                      conv_id=conversation_id,
+                                                      agent_id=agent.get("id"),
+                                                      call_ts=_TC_CALL_MONO.pop(tc["id"], None)):
+                        yield _gl
+                    result = _gated_out.get("result") or {"ok": False, "error": "工具执行异常"}
+                except Exception as _te:
+                    logger.exception("[agent_runtime][fast] 工具执行异常 tc=%s name=%s", tc.get("id"), tc["name"])
+                    result = {"error": f"工具执行异常: {type(_te).__name__}: {_te}"}
                 # 子智能体运行事件副本 → 落库字段（须在 truncate 前取出，避免进 R: JSON 被截断）
                 _spawn_events = _extract_spawn_events(result)
                 # 先判断是不是图片：一次调用同时给 truncate 和 followup 用，避免重复 I/O
@@ -2180,6 +2276,8 @@ async def _agent_reply_inner(conversation_id: int, agent: dict, user_input: str,
     # 都还没被 LLM 看过，第一轮 chat 前全部保留。
     _tool_round_start = 0
     _text_history: list[str] = []  # 记录每轮 assistant 纯文本签名，用于循环检测
+    _tool_sig_prev: tuple | None = None  # 上一轮工具调用签名（规范化后）
+    _tool_sig_streak = 0                  # 与上一轮签名相同的连续轮数
     _serial_sent = False  # 串行"发送即停"：本轮运行是否已把消息交给下游（下一轮只输出结束语）
 
     for round_idx in range(max_tool_rounds):
@@ -2241,10 +2339,8 @@ async def _agent_reply_inner(conversation_id: int, agent: dict, user_input: str,
                         _cinfo = await _mc(conv, agent, interface, model, system_prompt_base, force=True)
                         if _cinfo:
                             _rebuilt = [messages[0]]
-                            for m in _av(conv, agent.get("id")):
-                                _entry = _history_llm_entry(m, mode, speaker_names, agent.get("id"))
-                                if _entry is not None:
-                                    _rebuilt.append(_entry)
+                            _rebuilt.extend(_build_history_entries(
+                                _av(conv, agent.get("id")), mode, speaker_names, agent.get("id")))
                             messages[:] = _rebuilt
                             # 重建后历史中已无图片 followup，重置本轮起点标记
                             _tool_round_start = len(messages)
@@ -2460,6 +2556,42 @@ async def _agent_reply_inner(conversation_id: int, agent: dict, user_input: str,
         # 记录本轮文本签名供后续轮次比较
         _text_history.append(assistant_text[:800].strip())
 
+        # —— 工具级循环检测：同一工具 + 相同参数连续多轮重复 → 软纠错 / 强制结束 ——
+        if assistant_tool_calls:
+            def _canon_tool_call(tc: dict) -> tuple:
+                _fn = tc["function"]
+                try:
+                    _a = json.loads(_fn["arguments"]) if isinstance(_fn["arguments"], str) else (_fn["arguments"] or {})
+                except Exception:
+                    _a = {}
+                return (_fn["name"], json.dumps(_a, ensure_ascii=False, sort_keys=True))
+
+            _curr_tool_sig = tuple(sorted(_canon_tool_call(_tc) for _tc in assistant_tool_calls))
+            if _curr_tool_sig == _tool_sig_prev:
+                _tool_sig_streak += 1
+            else:
+                _tool_sig_prev = _curr_tool_sig
+                _tool_sig_streak = 1
+
+            if _tool_sig_streak >= TOOL_LOOP_HARD_STREAK:
+                yield (f"RN:（检测到同一工具连续重复调用 {_tool_sig_streak} 轮且无进展，"
+                       f"已强制结束本轮，避免空转）\n")
+                logger.warning("[agent_runtime] 工具级死循环被强制结束 round=%d sig=%s",
+                               round_idx, _curr_tool_sig)
+                final_text_parts.append(
+                    assistant_text or "（运行因检测到工具调用死循环而中止，请检查任务推进情况。）")
+                break
+            if _tool_sig_streak >= TOOL_LOOP_SOFT_STREAK:
+                _tool_loop_correction = (
+                    "[系统检测 · 工具调用循环]\n"
+                    "你已连续多轮调用同一个工具且参数完全相同，没有取得新进展。\n"
+                    "**立即行动**：不要再重复调用该工具。先阅读已返回的工具结果，"
+                    "据此推进实际任务（写文件、跑命令、勾选验收项等）；只有状态确实发生变化时才需要再次查询。"
+                )
+                messages.append({"role": "user", "content": _tool_loop_correction})
+                yield f"RN:（检测到工具调用重复 {_tool_sig_streak} 轮，已注入纠错反馈）\n"
+                logger.warning("[agent_runtime] 工具调用重复 round=%d streak=%d", round_idx, _tool_sig_streak)
+
         # —— 实时检测纠错：本轮若发现非法工具调用，注入 system 反馈让模型修正 ——
         if _round_invalid_calls:
             _invalid_lines = []
@@ -2521,7 +2653,10 @@ async def _agent_reply_inner(conversation_id: int, agent: dict, user_input: str,
                     else:
                         _send_handled = True
                         # 复用 a2a 的目标解析与方向性校验
-                        target, err = _resolve_target(turn, args.get("to_agent"))
+                        try:
+                            target, err = _resolve_target(turn, args.get("to_agent"))
+                        except Exception as _re:
+                            target, err = None, f"目标解析异常: {type(_re).__name__}: {_re}"
                         if err:
                             result = {"error": err}
                         elif target.get("id") == agent.get("id"):
@@ -2588,12 +2723,17 @@ async def _agent_reply_inner(conversation_id: int, agent: dict, user_input: str,
                 else:
                     # 非 send_message（串/并行一致）→ 走权限闸门 + 普通执行路径
                     _gated_out: dict = {}
-                    async for _gl in _exec_tool_gated(tc["id"], fn["name"], args, _gated_out,
-                                                      conv_id=conversation_id,
-                                                      agent_id=agent.get("id"),
-                                                      call_ts=_TC_CALL_MONO.pop(tc["id"], None)):
-                        yield _gl
-                    result = _gated_out.get("result") or {"ok": False, "error": "工具执行异常"}
+                    try:
+                        async for _gl in _exec_tool_gated(tc["id"], fn["name"], args, _gated_out,
+                                                          conv_id=conversation_id,
+                                                          agent_id=agent.get("id"),
+                                                          call_ts=_TC_CALL_MONO.pop(tc["id"], None)):
+                            yield _gl
+                        result = _gated_out.get("result") or {"ok": False, "error": "工具执行异常"}
+                    except Exception as _te:
+                        # 工具执行抛异常也必须落一条错误结果回灌，避免悬空 tool_call 污染历史
+                        logger.exception("[agent_runtime] 工具执行异常 tc=%s name=%s", tc.get("id"), fn["name"])
+                        result = {"error": f"工具执行异常: {type(_te).__name__}: {_te}"}
                 # 子智能体运行事件副本 → 落库字段（须在 truncate 前取出，避免进 R: JSON 被截断）
                 _spawn_events = _extract_spawn_events(result)
 

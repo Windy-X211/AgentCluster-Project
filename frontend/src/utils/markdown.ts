@@ -164,7 +164,9 @@ function extractMathSegments(src: string): { text: string; segs: MathSeg[] } {
         if (close > i + 1) {
           const tex = src.slice(i + 1, close)
           const lastCh = tex[tex.length - 1]
-          if (lastCh !== ' ' && lastCh !== '\t') {
+          // 含 CJK 中文 → 视为正文里的普通 $（货币/误写），不当公式解析，避免 KaTeX 对中文刷 math-mode 警告
+          const hasCjk = /[\u4e00-\u9fff\uff00-\uffef]/.test(tex)
+          if (!hasCjk && lastCh !== ' ' && lastCh !== '\t') {
             out += placeholder(false, tex)
             i = close + 1
             continue
@@ -203,7 +205,8 @@ function looksTruncated(tex: string): boolean {
 /** 单条公式渲染：完整公式正常渲染（真实语法错误才显示 KaTeX 红标）；
  *  截断公式剥掉末尾悬空 token 重试，渲染出"已生成的部分"，等下一帧补全。 */
 function renderTex(tex: string, display: boolean): string {
-  const opts = { throwOnError: true, displayMode: display } as const
+  // strict:false 关闭 KaTeX 对 unicodeTextInMathMode 等的 strict 告警刷屏（中文误入公式时不再逐条写 console/主日志）
+  const opts = { throwOnError: true, displayMode: display, strict: false } as const
   if (!looksTruncated(tex)) {
     try {
       return katex.renderToString(tex, opts)
@@ -473,6 +476,31 @@ export function renderChatMarkdown(text: string | undefined | null): string {
   return _postChatAttachments(html)
 }
 
+// 聊天消息里可识别为工作区文件引用的常见扩展名（带目录的相对路径不限制扩展名）
+const FILE_REF_EXTS = new Set([
+  'json', 'jsonl', 'md', 'txt', 'py', 'js', 'mjs', 'cjs', 'ts', 'vue', 'html',
+  'css', 'scss', 'svg', 'yaml', 'yml', 'toml', 'ini', 'cfg', 'log', 'csv',
+  'xml', 'env', 'map', 'sql', 'sh', 'bat', 'png', 'jpg', 'jpeg', 'gif', 'webp',
+  'bmp', 'ico', 'pdf', 'doc', 'docx', 'ppt', 'pptx', 'xls', 'xlsx', 'zip',
+])
+
+/** 判断行内代码文本是否像一个工作区文件引用（文件名 / 相对路径 / 绝对路径） */
+function _isFileRefRef(ref: string): boolean {
+  if (!ref || ref.length > 200) return false
+  // 绝对路径：Windows 盘符 / UNC / POSIX 根
+  const absolute = /^[A-Za-z]:[\\/]/.test(ref) || ref.startsWith('//') || ref.startsWith('/')
+  if (absolute) {
+    if (/[\s'"<>|]/.test(ref)) return false
+    return /\.[A-Za-z0-9]{1,10}$/.test(ref)
+  }
+  // 相对路径：拒绝空格与常见运算符 / 标点（排除 `1u = 1m`、`#7FB6D9` 等非代码引用）
+  if (/[\s=()\[\]{}'"#$~;*?!<>|,，。；：！？]/.test(ref)) return false
+  const m = ref.match(/^([\w.\-\u4e00-\u9fff]+(?:[\\/][\w.\-\u4e00-\u9fff]+)*)\.([A-Za-z0-9]{1,10})$/)
+  if (!m) return false
+  const ext = m[2].toLowerCase()
+  return /[\\/]/.test(ref) || FILE_REF_EXTS.has(ext)
+}
+
 function _postChatAttachments(html: string): string {
   let out = html
 
@@ -523,6 +551,37 @@ function _postChatAttachments(html: string): string {
         `<img${preAttrs}src="${absSrc}"${postAttrs} class="chat-att-img" alt="${escAttrValue(alt)}">` +
         `</span>`
     })
+
+  // 3. 行内代码中的文件引用 → 可点击标记（点击后在当前会话工作区打开）
+  //    先保护 <pre> 代码块，避免把块内 <code> 误包成文件引用
+  const prePlaceholders: string[] = []
+  out = out.replace(/<pre\b[\s\S]*?<\/pre>/gi, (m) => {
+    prePlaceholders.push(m)
+    return `%%PRE${prePlaceholders.length - 1}%%`
+  })
+  out = out.replace(/<code>([^<]*)<\/code>/gi, (m, inner: string) => {
+    const ref = (inner || '').trim()
+    if (!ref) return m
+    // 整段就是文件引用
+    if (_isFileRefRef(ref)) {
+      return `<span class="chat-file-ref" data-ref="${escAttrValue(ref)}"><code>${inner}</code></span>`
+    }
+    // 混合代码段（如 `scene_algorithm.md §12`）：按空白拆出其中的文件名 token 单独可点击
+    const tokens = ref.split(/(\s+)/)
+    const parts: string[] = []
+    let wrapped = false
+    for (const tok of tokens) {
+      if (!tok || /^\s+$/.test(tok)) { parts.push(tok); continue }
+      if (_isFileRefRef(tok)) {
+        parts.push(`<span class="chat-file-ref" data-ref="${escAttrValue(tok)}">${tok}</span>`)
+        wrapped = true
+      } else {
+        parts.push(tok)
+      }
+    }
+    return wrapped ? `<code>${parts.join('')}</code>` : m
+  })
+  out = out.replace(/%%PRE(\d+)%%/g, (_m, idx: string) => prePlaceholders[parseInt(idx, 10)] ?? '')
 
   return out
 }

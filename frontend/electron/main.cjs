@@ -219,19 +219,35 @@ function _detectSystemNode() {
 }
 
 function _detectPython() {
-  // 优先项目内 venv（相对路径，跨设备可用），否则走 PATH
-  const venvCandidates = [
+  const { execSync } = require('child_process')
+  // 候选解释器：项目 venv 优先，其次常见固定安装，最后回退 PATH python
+  const candidates = [
     path.join(PROJECT_ROOT, '.venv', 'Scripts', 'python.exe'),
     path.join(PROJECT_ROOT, 'venv', 'Scripts', 'python.exe'),
-  ]
-  for (const p of venvCandidates) {
-    if (fs.existsSync(p)) {
-      _log('Found venv python: ' + p)
-      return p
-    }
+    'F:\\anaconda3\\python.exe',
+    path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Python', 'Python314', 'python.exe'),
+    'python',
+    'python3',
+  ].filter(Boolean)
+
+  const _hasDeps = (py) => {
+    try {
+      execSync(`"${py}" -c "import fastapi, httpx"`, { stdio: 'pipe', timeout: 4000 })
+      return true
+    } catch { return false }
   }
-  // 走 PATH（会用用户系统配置的 python）
-  _log('Falling back to PATH "python"')
+
+  for (const py of candidates) {
+    // 固定路径不存在直接跳过；PATH 名交给系统解析
+    if (py.includes('\\') && !fs.existsSync(py)) continue
+    if (_hasDeps(py)) {
+      _log('Selected python (fastapi ok): ' + py)
+      return py
+    }
+    _log('python 候选缺依赖，跳过: ' + py)
+  }
+  // 全部探测失败 → 回退 PATH python（保留原行为，便于在日志里看到真实报错）
+  _log('⚠️ 未探测到含 fastapi 的 python，回退 PATH "python"')
   return 'python'
 }
 
@@ -1005,6 +1021,29 @@ let snipWin = null         // 区域截图选区窗（全屏）
 let fairyPollTimer = null
 let _snipFullImg = null    // 选区期间的全屏 nativeImage（物理分辨率）
 let _snipScale = 1         // 主屏 DPI 缩放（CSS 逻辑坐标 → 物理像素）
+// 截图去向待取队列：小窗/主窗的 RightPanel 是「挂载后才绑 quick:shot / fairy:shot」，
+// 而截图完成时窗口往往还在 ready 门控里（Vue 还没挂载 RightPanel）→ 单次 push 会静默丢失。
+// 因此 push 的同时把路径存这里，渲染器挂载后主动 invoke 取走（取完即清），两路谁先到都能接上。
+const _pendingShots = { main: null, quick: null }
+
+// 球窗「按下 → 拖动 → 松开」由主进程裁决：
+// 页面侧用 screenX/screenY 判位移会被穿透期转发的 mousemove 坐标抖动误判成拖动
+// （一抖就 moved=true → 松手被当成拖动 → 单击失效；且 wx 还是 null → 窗口也不动 = 拖不动）。
+// 主进程用 screen.getCursorScreenPoint() 的真实光标位移 + 自己记录的窗口原点判定，彻底绕开这些抖动。
+let _fairyPress = null   // { id, win, sx, sy, wx, wy, moved }
+let _fairyPressSeq = 0
+
+// —— 球窗穿透兜底网（不依赖 Chromium 的 WH_MOUSE_LL 转发钩子）——
+// 背景：setIgnoreMouseEvents(true,{forward:true}) 靠 Chromium 装全局低层鼠标钩子把 mousemove
+// 转发给页面，页面据此做命中测试翻转穿透态。球窗被截图流程 hide → show 之后这条接线会失效
+// （实测：show 回来页面收不到任何 mousemove → lastMouse 冻结 → 永远停在「穿透」，
+//  表现就是球的点击/拖动全部无效）。
+// 兜底：页面把精灵命中矩形（窗口内 CSS px）上报到这里，主进程用 screen.getCursorScreenPoint()
+// 直接轮询光标位置，自己决定穿/不穿。这样即使转发钩子死掉，光标压到精灵上时窗口也会恢复可点击。
+let _fairyHit = null            // { x, y, w, h } 窗口内 CSS px
+let _fairyNetTimer = null
+let _fairyNetInside = null      // 上次裁决：光标是否在精灵上（null=未知，下次强制下发）
+let _fairyHidePos = null        // 进截图流程前球窗的原位置（用「移出屏幕」代替 hide()，见 startSnip 注释）
 
 // 右键菜单窗内容：预读 menu.html 编码为 data URL，彻底消除每次右键的 HTTP 回环请求。
 // menu.html 是纯静态页面（皮肤选择、动作分发），不需要后端动态下发；
@@ -1027,6 +1066,8 @@ function _fairyWebPrefs() {
 function createFairyWin() {
   if (fairyWin && !fairyWin.isDestroyed()) return fairyWin
   const wa = screen.getPrimaryDisplay().workAreaSize
+  _fairyHit = null
+  _fairyNetInside = null
   fairyWin = new BrowserWindow({
     // 精灵容器 min-height 200px + 底部投影 40px + stage padding 28px ≈ 268px 高
     // 220×260 足够装下精灵本体 + 呼吸动画 + 轮廓光 + 投影（scale 任何档位都可见）
@@ -1043,14 +1084,42 @@ function createFairyWin() {
   // 初始即穿透（页面脚本加载前的窗口里大部分是空白；页面加载后由 hit-test 动态翻转）
   try { fairyWin.setIgnoreMouseEvents(true, { forward: true }) } catch { }
   fairyWin.once('ready-to-show', () => fairyWin.show())
+  startFairyHitNet()
   fairyWin.webContents.on('did-fail-load', (_e, code) => {
     // 后端未就绪 / 拓展刚停用 → 关闭，等下一轮轮询重试
     _log(`[fairy] 球页面加载失败 code=${code}，稍后重试`)
     try { fairyWin.close() } catch { }
     fairyWin = null
   })
-  fairyWin.on('closed', () => { fairyWin = null })
+  fairyWin.on('closed', () => { fairyWin = null; stopFairyHitNet() })
   return fairyWin
+}
+
+// —— 穿透兜底网：主进程自己轮询光标，兜住 Chromium 转发钩子失效的情况 ——
+function startFairyHitNet() {
+  stopFairyHitNet()
+  _fairyNetTimer = setInterval(() => {
+    if (!fairyWin || fairyWin.isDestroyed() || !fairyWin.isVisible()) return
+    let b
+    try { b = fairyWin.getBounds() } catch { return }
+    let c
+    try { c = screen.getCursorScreenPoint() } catch { return }
+    const inWin = c.x >= b.x && c.x < b.x + b.width && c.y >= b.y && c.y < b.y + b.height
+    let inside = inWin
+    const h = _fairyHit
+    if (inside && h) {
+      inside = c.x >= b.x + h.x && c.x <= b.x + h.x + h.w && c.y >= b.y + h.y && c.y <= b.y + h.y + h.h
+    }
+    if (inside === _fairyNetInside) return
+    _fairyNetInside = inside
+    try { fairyWin.setIgnoreMouseEvents(!inside, { forward: true }) } catch { }
+  }, 60)
+  if (_fairyNetTimer && _fairyNetTimer.unref) _fairyNetTimer.unref()
+}
+
+function stopFairyHitNet() {
+  if (_fairyNetTimer) { clearInterval(_fairyNetTimer); _fairyNetTimer = null }
+  _fairyNetInside = null
 }
 
 async function showMainWindow(route) {
@@ -1173,6 +1242,9 @@ function openFairyMenu(x, y) {
 }
 
 function openQuickChat(shotPath) {
+  // 先入队：无论小窗是「新建（页面还没挂载 RightPanel）」还是「复用在用」，
+  // 渲染器挂载/收到 push 后都能拿到这张截图（takeShot 取走，path 相同自动去重）
+  if (shotPath) _pendingShots.quick = shotPath
   if (quickWin && !quickWin.isDestroyed()) {
     quickWin.show()
     quickWin.focus()
@@ -1201,6 +1273,7 @@ function openQuickChat(shotPath) {
 }
 
 function sendQuickShot(shotPath) {
+  _pendingShots.quick = shotPath
   if (quickWin && !quickWin.isDestroyed()) {
     quickWin.webContents.send('quick:shot', { path: shotPath })
   }
@@ -1209,10 +1282,16 @@ function sendQuickShot(shotPath) {
 // —— 区域截图：隐藏球 → desktopCapturer 全屏截 → 选区窗框选 → 裁剪保存 → 分发去向 ——
 async function startSnip() {
   closeFairyMenu()   // 菜单开着时点截图提问：先进截图流程（捕获层不能入镜）
-  // 球置顶会入镜 → 先藏（结束后恢复）
+  // 球置顶会入镜 → 先让它离场（结束后复位）
+  // ⚠️ 不要用 fairyWin.hide()：实测 Windows 下 hide → show 之后该窗口的鼠标输入链路被永久切断
+  // （EX_TRANSPARENT 位能正常翻转、WindowFromPoint 也指向球窗，但页面收不到任何 mousedown，
+  //   setBounds 抖动 / 移屏 / 重设穿透都救不回来，只有重建窗口才行）。
+  // 改成「把窗口整体移出屏幕」：不进冻结画面，输入链路完好（实测移出再移回，点击/拖动照常）。
   let fairyHidden = false
   if (fairyWin && !fairyWin.isDestroyed() && fairyWin.isVisible()) {
-    fairyWin.hide()
+    const [fx, fy] = fairyWin.getPosition()
+    _fairyHidePos = { x: fx, y: fy }
+    try { fairyWin.setPosition(-(fairyWin.getBounds().width + 40), fy) } catch { }
     fairyHidden = true
     await new Promise(r => setTimeout(r, 160))
   }
@@ -1230,16 +1309,22 @@ async function startSnip() {
     if (!src || src.thumbnail.isEmpty()) throw new Error('未获取到屏幕内容')
     _snipFullImg = src.thumbnail
     _snipScale = scaleFactor
+    // Windows 会把「构造时的全屏尺寸」钳制到工作区（1920×1080 只给到 1920×1032），
+    // 底部任务栏那一条就露在冻结画面外面，且 100vh 只有 1032 会让截图被竖向压扁。
+    // 必须在 show 之前显式 setBounds 到物理全屏一次，才能盖住任务栏、让冻结画面 1:1 铺满。
+    const fullBounds = { x: primary.bounds.x, y: primary.bounds.y, width, height }
     snipWin = new BrowserWindow({
-      x: primary.bounds.x, y: primary.bounds.y, width, height,
+      ...fullBounds,
       frame: false, transparent: true, alwaysOnTop: true,
       skipTaskbar: true, resizable: false, fullscreenable: false,
       show: false,
       webPreferences: _fairyWebPrefs(),
     })
     snipWin.setAlwaysOnTop(true, 'screen-saver')
+    snipWin.setBounds(fullBounds)   // 穿透构造期的工作区钳制（实测：构造后 1032，setBounds 后 1080）
     snipWin.loadURL(`${FAIRY_BASE}/snip`)
     snipWin.once('ready-to-show', () => {
+      snipWin.setBounds(fullBounds)   // 兜底：show 时窗口管理器仍可能再钳一次
       snipWin.show()
       snipWin.focus()
       snipWin.webContents.send('snip:image', _snipFullImg.toDataURL())
@@ -1249,7 +1334,14 @@ async function startSnip() {
     _log('[fairy] 截图启动失败：' + (err?.message || err))
     _dialogSync('截图失败', String(err?.message || err))
     closeSnipWin()
-    if (fairyHidden && fairyWin && !fairyWin.isDestroyed()) fairyWin.show()
+    if (fairyHidden && fairyWin && !fairyWin.isDestroyed()) {
+      if (_fairyHidePos) { try { fairyWin.setPosition(_fairyHidePos.x, _fairyHidePos.y) } catch { } ; _fairyHidePos = null }
+      try {
+        fairyWin.setIgnoreMouseEvents(false)
+        fairyWin.setIgnoreMouseEvents(true, { forward: true })
+        _fairyNetInside = null   // 兜底网重新裁决（转发钩子此时可能已经失效）
+      } catch { }
+    }
   }
 }
 
@@ -1261,7 +1353,20 @@ function closeSnipWin() {
 
 async function onSnipChoose(data) {
   const target = data?.target
-  const restoreFairy = () => { if (fairyWin && !fairyWin.isDestroyed() && !fairyWin.isVisible()) fairyWin.show() }
+  // 截图流程结束后把球复位（收回屏幕外、重设穿透接线、让兜底网重新裁决）
+  const restoreFairy = () => {
+    if (!fairyWin || fairyWin.isDestroyed()) return
+    if (_fairyHidePos) {
+      try { fairyWin.setPosition(_fairyHidePos.x, _fairyHidePos.y) } catch { }
+      _fairyHidePos = null
+    }
+    if (!fairyWin.isVisible()) fairyWin.show()
+    try {
+      fairyWin.setIgnoreMouseEvents(false)
+      fairyWin.setIgnoreMouseEvents(true, { forward: true })
+      _fairyNetInside = null   // 兜底网重新裁决（转发钩子此时可能已经失效）
+    } catch { }
+  }
   if (!target || target === 'cancel') { closeSnipWin(); restoreFairy(); return }
   const rect = data?.rect
   if (!rect || !_snipFullImg) { closeSnipWin(); restoreFairy(); return }
@@ -1281,6 +1386,8 @@ async function onSnipChoose(data) {
     fs.writeFileSync(shotPath, cropped.toPNG())
     closeSnipWin()
     if (target === 'main') {
+      // 先入队再切窗：主窗可能正在最小化/在别的路由，RightPanel 未必已挂载（500ms 定时不保证）
+      _pendingShots.main = shotPath
       // 先回首页（RightPanel 挂载/KeepAlive 恢复）再发截图事件，避免停在设置页收不到
       await showMainWindow('#/')
       setTimeout(() => {
@@ -1324,6 +1431,7 @@ function startFairyPolling() {
 
 function registerFairyIPC() {
   ipcMain.handle('fairy:openMain', (_e, route) => {
+    _log(`[fairy] openMain vis=${!!(mainWindow && mainWindow.isVisible())} min=${!!(mainWindow && mainWindow.isMinimized())} focused=${!!(mainWindow && mainWindow.isFocused())}`)
     // 单击切换：主窗不可见/已最小化 → 恢复显示；可见但被遮挡（非焦点）→ 置前聚焦；可见且已聚焦 → 最小化到任务栏
     if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized()) {
       if (mainWindow.isFocused()) {
@@ -1372,10 +1480,55 @@ function registerFairyIPC() {
     const p = w.getPosition()
     return { x: p[0], y: p[1] }
   })
+  // —— 截图去向主动取（渲染器挂载后调用；push 丢了也能补上）——
+  ipcMain.handle('fairy:takeShot', (_e, scope) => {
+    const key = scope === 'quick' ? 'quick' : 'main'
+    const p = _pendingShots[key]
+    _pendingShots[key] = null
+    return p
+  })
+  // —— 球窗按下/拖动/松开（主进程按真实光标位移裁决，见 _fairyPress 注释）——
+  ipcMain.handle('fairy:dragStart', (e) => {
+    const w = BrowserWindow.fromWebContents(e.sender)
+    if (!w || w.isDestroyed()) return null
+    const p = screen.getCursorScreenPoint()
+    const [wx, wy] = w.getPosition()
+    _fairyPress = { id: ++_fairyPressSeq, win: w, sx: p.x, sy: p.y, wx, wy, moved: false }
+    _log(`[fairy] dragStart id=${_fairyPress.id} win=${wx},${wy} cur=${p.x},${p.y}`)
+    return _fairyPress.id
+  })
+  ipcMain.handle('fairy:dragMove', (_e, id) => {
+    if (!_fairyPress || _fairyPress.id !== id) return false
+    const w = _fairyPress.win
+    if (!w || w.isDestroyed()) return false
+    const p = screen.getCursorScreenPoint()
+    const dx = p.x - _fairyPress.sx
+    const dy = p.y - _fairyPress.sy
+    if (!_fairyPress.moved && Math.abs(dx) + Math.abs(dy) > 4) _fairyPress.moved = true
+    if (!_fairyPress.moved) return false
+    w.setPosition(Math.round(_fairyPress.wx + dx), Math.round(_fairyPress.wy + dy))
+    return true
+  })
+  // 返回 true = 本次按下-松开判定为「点击」（未产生有效位移）
+  ipcMain.handle('fairy:dragEnd', (_e, id) => {
+    const st = _fairyPress
+    if (!st || st.id !== id) return false
+    _fairyPress = null
+    _log(`[fairy] dragEnd id=${id} moved=${st.moved} isClick=${!st.moved}`)
+    return !st.moved
+  })
   // 穿透开关（球页 hit-test 驱动）：forward:true → 穿透期间 mousemove 仍派发给球页做命中测试
   ipcMain.handle('fairy:setIgnoreMouse', (e, ignore) => {
     const w = BrowserWindow.fromWebContents(e.sender)
+    _fairyNetInside = !ignore   // 页面已自行裁决过一次，让兜底网跟着它的结论走，避免来回打架
     if (w) { try { w.setIgnoreMouseEvents(!!ignore, { forward: true }) } catch { } }
+  })
+  // 球页上报精灵命中矩形（窗口内 CSS px），穿透兜底网据此判断光标是否压在精灵上
+  ipcMain.handle('fairy:hitRect', (e, r) => {
+    if (!r || typeof r.x !== 'number') return
+    const w = BrowserWindow.fromWebContents(e.sender)
+    if (!w || (fairyWin && w !== fairyWin)) return
+    _fairyHit = { x: r.x, y: r.y, w: r.w, h: r.h }
   })
   ipcMain.handle('fairy:moveTo', (e, x, y) => {
     const w = BrowserWindow.fromWebContents(e.sender)

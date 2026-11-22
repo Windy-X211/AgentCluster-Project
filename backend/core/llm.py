@@ -220,6 +220,20 @@ def _clean_tool_name(raw: str, known_names: set[str]) -> str:
     return s or raw
 
 
+# 调用 ID 形态（上游标准 / 伪协议 id 均以 call_ 开头）；后端自生成结果 id
+# （file_patch_32_… / cmd_run_16_…）不以 call_ 开头，不算畸形名。
+_CALL_ID_RE = _re.compile(r"call_[A-Za-z0-9]")
+
+
+def _is_pseudo_call_id(name: str, call_id: str = "") -> bool:
+    """判断工具名字段是否被误填成调用 ID（上游畸形返回 function.name == id）。"""
+    if not name:
+        return False
+    if call_id and name == call_id:
+        return True
+    return bool(_CALL_ID_RE.match(name))
+
+
 # —— 工具名规范化：上游网关（DeepSeek 等）要求 function.name 匹配 ^[a-zA-Z0-9_-]+$（不含点号），
 #    内部工具名用点号分隔（file.read / cluster.send_message），发往上游前统一替换为下划线，
 #    接收模型返回的工具名后再由 chat() 内的 name_decode 映射还原为原名。函数是确定性的，
@@ -897,13 +911,20 @@ async def chat(interface: dict, model: str, messages: list, stream: bool = False
                             if idx in tc_invalid:
                                 continue
                             # 流式结束仍未确定工具名 → 视为非法调用（避免把空名 tool_call 入库，
-                            # 否则下一轮请求会被上游以 "function/name cannot be empty" 拒绝）
-                            if not entry.get("name"):
+                            # 否则下一轮请求会被上游以 "function/name cannot be empty" 拒绝）。
+                            # 另拦截畸形返回：function.name 被填成调用 ID（call_… / 与 id 相同），
+                            # 否则前端工具卡片会把 tool_call_id 当工具名显示。
+                            _name = entry.get("name") or ""
+                            if not _name or _is_pseudo_call_id(_name, entry.get("id", "")):
+                                _logger.warning(
+                                    "拦截畸形工具调用：id=%s name=%r（function.name 为空或为调用 ID）",
+                                    entry["id"], _name,
+                                )
                                 tc_invalid[idx] = {
                                     "id": entry["id"], "name": "",
                                     "raw_args": entry.get("args") or "",
-                                    "reason": "工具调用缺少函数名（function.name 为空），已拦截并跳过执行",
-                                    "pattern_hit": "empty_tool_name",
+                                    "reason": "工具调用缺少函数名（function.name 为空或为调用 ID），已拦截并跳过执行",
+                                    "pattern_hit": "empty_tool_name" if not _name else "id_like_tool_name",
                                 }
                                 yield ("tool_call_invalid", tc_invalid[idx])
                                 continue

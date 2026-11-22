@@ -116,7 +116,9 @@ def is_dangerous(name: str) -> bool:
     """
     if not name:
         return False
-    if name.split(".", 1)[0] in _WORKFLOW_PREFIXES:
+    # 同时兼容点号名（spec.get_status）与上游下划线编码名（spec_get_status）
+    _wf_head = name.split(".", 1)[0].split("_", 1)[0]
+    if _wf_head in _WORKFLOW_PREFIXES:
         return False
     if name in DANGEROUS_COMMANDS:
         return True

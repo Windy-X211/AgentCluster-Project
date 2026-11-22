@@ -504,7 +504,11 @@ def open_with_system(path: str) -> dict:
 
 
 def _resolve_under(workdir: str, path: str) -> Path | None:
-    """把 path 解析为 workdir 内的绝对路径（防路径穿越）；不在其内返回 None。"""
+    """解析路径：绝对路径按原样规范化；相对路径锚定到工作目录。
+
+    不再做工作区 containment 校验——访问范围由用户自行判断、自行负责；
+    workdir 为空时返回 None。
+    """
     if not workdir:
         return None
     wd = Path(workdir).resolve()
@@ -512,23 +516,18 @@ def _resolve_under(workdir: str, path: str) -> Path | None:
     if not p.is_absolute():
         p = wd / p
     try:
-        rp = p.resolve()
+        return p.resolve()
     except Exception:
-        return None
-    try:
-        rp.relative_to(wd)
-        return rp
-    except ValueError:
         return None
 
 
 def read_file(workdir: str, path: str) -> dict:
-    """读取工作区内文件。文本走 UTF-8（失败回退 gbk；≤2MB）；
+    """读取文件。文本走 UTF-8（失败回退 gbk；≤2MB）；
     Office/PDF（docx/doc/xls/xlsx/ppt/pptx/pdf）走专用库抽取纯文本。
     """
     p = _resolve_under(workdir, path)
     if not p:
-        return {"error": "路径不在工作区内"}
+        return {"error": "路径无效或不可访问"}
     if not p.is_file():
         return {"error": f"不是文件或不存在：{path}"}
     ext = p.suffix.lower().lstrip(".")
@@ -563,7 +562,7 @@ def write_file(workdir: str, path: str, content: str) -> dict:
     """写文件（UTF-8），自动创建父目录。"""
     p = _resolve_under(workdir, path)
     if not p:
-        return {"error": "路径不在工作区内"}
+        return {"error": "路径无效或不可访问"}
     if p.is_dir():
         return {"error": "目标是目录"}
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -591,7 +590,7 @@ def copy_file(workdir: str, src: str, dest_dir: str) -> dict:
 
     - src 为绝对路径时按绝对路径使用（用于跨工作区粘贴：从 A 工作区复制后到 B 工作区粘贴）
     - src 为相对路径时解析到本工作区内
-    - dest_dir 永远限制在工作区内（不允许跨工作区写入）
+    - dest_dir 为绝对路径时按原样使用，相对路径锚定本工作区（不再限制跨工作区写入）
     """
     sp = Path(src)
     if sp.is_absolute():

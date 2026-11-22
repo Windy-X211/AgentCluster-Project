@@ -65,6 +65,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     action: (name, payload) => ipcRenderer.invoke('fairy:action', name, payload),
     /** 点击穿透开关（hit-test 模式：空白穿透、精灵可见部分接收；forward 保持 mousemove 派发供命中测试） */
     setIgnoreMouse: (ignore) => ipcRenderer.invoke('fairy:setIgnoreMouse', ignore),
+    /** 上报精灵命中矩形（窗口内 CSS px）：主进程轮询光标位置做穿透兜底，不依赖转发钩子 */
+    hitRect: (r) => ipcRenderer.invoke('fairy:hitRect', r),
     /** 右键 → 独立菜单窗：球窗把鼠标屏幕坐标交主进程定位弹窗 */
     openMenu: (x, y) => ipcRenderer.invoke('fairy:openMenu', x, y),
     /** 关闭菜单（菜单窗选完自关 / 全屏捕获层点击外部关闭时调用） */
@@ -76,6 +78,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
     winPos: () => ipcRenderer.invoke('fairy:winPos'),
     /** 移动当前窗口到屏幕坐标 */
     moveTo: (x, y) => ipcRenderer.invoke('fairy:moveTo', x, y),
+
+    /** 按下：主进程记录窗口原点 + 真实光标起点，返回本次拖动的 id */
+    dragStart: () => ipcRenderer.invoke('fairy:dragStart'),
+    /** 拖动中：主进程按真实光标位移移动窗口，返回是否已判定为拖动 */
+    dragMove: (id) => ipcRenderer.invoke('fairy:dragMove', id),
+    /** 松开：主进程裁决点击/拖动，返回 true 表示「点击」 */
+    dragEnd: (id) => ipcRenderer.invoke('fairy:dragEnd', id),
+    /** 主动取截图（'quick' 小窗 / 'main' 主窗）：挂载后调用，防 push 早于监听丢失 */
+    takeShot: (scope) => ipcRenderer.invoke('fairy:takeShot', scope),
     /** 关闭当前窗口（frameless 自绘关闭按钮用） */
     closeWin: () => ipcRenderer.invoke('fairy:closeWin'),
   },

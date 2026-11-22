@@ -587,8 +587,15 @@ const LB_MIN_H = 120
 const LB_MAX_SCALE = 8
 const LB_MIN_SCALE = 0.1
 
-// 聊天附件预览器（文件卡片点击后打开内置 FileViewer）
+// 聊天附件预览器（文件卡片 / 消息内文件引用点击后打开内置 FileViewer）
 const chatViewerFile = ref<ViewerFile | null>(null)
+// 预览器归属的画布：null 走根级 /api/fs（绝对路径附件）；非 null 走画布工作区相对路径解析
+const chatViewerCanvasId = ref<number | null>(null)
+
+function closeChatViewer() {
+  chatViewerFile.value = null
+  chatViewerCanvasId.value = null
+}
 
 /** 图片 load：只保存原始尺寸，**不再改窗口大小**（图片 object-fit: contain 自动适配）。
  *  窗口尺寸由 openLightbox 一次到位按画布区最大值算好，避免闪变。 */
@@ -3511,11 +3518,11 @@ function formatFilePath(path: string, type: 'summary' | 'detail'): string {
   // 根据CSS中的max-width和font-size估算最大字符数
   let maxChars: number;
   if (type === 'summary') {
-    // .tr-filename: max-width: 140px; font-size: calc(10px * var(--font-scale))
-    maxChars = Math.floor(140 / 10); // 14
+    // .tr-filename: max-width: 200px; font-size: calc(10px * var(--font-scale))
+    maxChars = Math.floor(200 / 10); // 20
   } else {
-    // .tr-filename-mini: max-width: 100px; font-size: calc(9.5px * var(--font-scale))
-    maxChars = Math.floor(100 / 9.5); // 10
+    // .tr-filename-mini: max-width: 160px; font-size: calc(9.5px * var(--font-scale))
+    maxChars = Math.floor(160 / 9.5); // 16
   }
   
   // 如果路径短于等于最大字符数，直接返回
@@ -3679,14 +3686,76 @@ function onChatBoxClick(e: MouseEvent) {
   const t = e.target as HTMLElement | null
   if (!t) return
   // 如果点击了消息气泡本身、按钮、链接、输入框、textarea 等可交互元素，则不触发折叠
-  if (t.closest('.msg, button, a, input, textarea, select, label, .chat-attach, .chat-img-wrap, .viz-slot, .ctx-summary-card')) return
+  if (t.closest('.msg, button, a, input, textarea, select, label, .chat-attach, .chat-img-wrap, .chat-file-ref, .viz-slot, .ctx-summary-card')) return
   convsCollapsed.value = !convsCollapsed.value
+}
+
+/** 在工作区项目树里按引用名查找文件节点：优先相对路径全等，其次按文件名匹配（取路径最短者） */
+function _findWorkspaceNode(nodes: any[], ref: string): any | null {
+  const norm = (s: string) => (s || '').replace(/\\/g, '/').toLowerCase()
+  const refNorm = norm(ref)
+  const refBase = refNorm.split('/').pop() || ''
+  const flat: any[] = []
+  const walk = (list: any[]) => {
+    for (const n of list || []) {
+      if (!n) continue
+      flat.push(n)
+      if (n.children?.length) walk(n.children)
+    }
+  }
+  walk(nodes)
+  const exact = flat.find(n => !n.is_dir && norm(n.rel || n.path) === refNorm)
+  if (exact) return exact
+  const base = flat.filter(n => !n.is_dir && norm(n.name) === refBase)
+  return base.sort((a, b) => String(a.path).length - String(b.path).length)[0] || null
+}
+
+/** 点击消息内的文件引用：解析到当前会话/画布工作区后用内置查看器打开 */
+async function openChatFileRef(ref: string) {
+  const conv = convs.currentData() as any
+  const baseName = ref.split(/[\\/]/).pop() || ref
+  // 绝对路径 → 根级 fs 查看器
+  const absolute = /^[A-Za-z]:[\\/]/.test(ref) || ref.startsWith('//') || ref.startsWith('/')
+  if (absolute) {
+    chatViewerCanvasId.value = null
+    chatViewerFile.value = { path: ref, name: baseName, size: 0 }
+    return
+  }
+  const cid: number | null = conv?.canvas_id ?? null
+  if (cid != null) {
+    // 画布工作区：拉取项目树定位文件（裸文件名也能按名匹配到子目录）
+    try {
+      const res: any = await api.canvases.workspace(cid, -1)
+      const hit = _findWorkspaceNode(res?.tree || [], ref)
+      if (hit) {
+        chatViewerCanvasId.value = cid
+        chatViewerFile.value = { path: hit.path, name: hit.name, size: hit.size || 0, mtime: hit.mtime }
+        return
+      }
+    } catch { /* 树拉取失败 → 仍按相对路径交给画布查看器，由后端返回不存在提示 */ }
+    chatViewerCanvasId.value = cid
+    chatViewerFile.value = { path: ref, name: baseName, size: 0 }
+    return
+  }
+  // 无绑定画布：会话工作区 / 默认工作区拼绝对路径，走根级 fs 查看器
+  const base = conv?.workdir || settings.data?.default_workdir || ''
+  const abs = base ? `${base.replace(/[\\/]+$/, '')}/${ref.replace(/^[\\/]+/, '')}` : ref
+  chatViewerCanvasId.value = null
+  chatViewerFile.value = { path: abs, name: baseName, size: 0 }
 }
 
 /** 聊天消息内附件点击事件委托（冒泡到 document 处理，支持 v-html 渲染的附件卡片） */
 function onChatAttachClick(e: MouseEvent) {
   const t = e.target as HTMLElement
   if (!t) return
+  // 消息内文件引用（行内代码标记）→ 在工作区打开
+  const refEl = t.closest('.chat-file-ref') as HTMLElement | null
+  if (refEl) {
+    e.stopPropagation()
+    const ref = (refEl.getAttribute('data-ref') || '').trim()
+    if (ref) openChatFileRef(ref)
+    return
+  }
   // 从目标向上找 chat-attach 或 chat-img-wrap 祖先
   const card = t.closest('.chat-attach, .chat-img-wrap') as HTMLElement | null
   if (!card) return
@@ -3696,6 +3765,7 @@ function onChatAttachClick(e: MouseEvent) {
   const name = (card.getAttribute('data-name') || '').trim()
   if (card.classList.contains('chat-attach') && path && name) {
     const sizeStr = card.getAttribute('data-size') || ''
+    chatViewerCanvasId.value = null
     chatViewerFile.value = {
       path, name,
       size: sizeStr ? parseInt(sizeStr, 10) || 0 : 0,
@@ -3755,37 +3825,51 @@ function unmountAllVizSlots() {
 // 气泡端 markdown.ts 的 chat-img-wrap 后处理再渲染成可点击缩略图，全链路一致。
 // 模块级防重绑：KeepAlive 失活时 ipcRenderer 监听仍存活，重复挂载不能重复绑定
 let _fairyShotBound = false
+// 小窗（QuickChatView）与主窗共用本组件：靠 __qcConvId 区分截图去向槽位
+function _shotScope(): 'quick' | 'main' {
+  return (window as any).__qcConvId != null ? 'quick' : 'main'
+}
+function addShotAttachment(path: string) {
+  if (!path) return
+  // 同一张截图不重复堆叠（重复收到同路径事件 / push 与 takeShot 双路都命中时忽略）
+  if (attachments.value.some(a => a.path === path)) return
+  const name = path.split(/[\\/]/).pop() || '截图.png'
+  const att: ChatAttachment = {
+    id: crypto.randomUUID(),
+    name,
+    path,
+    size: 0,
+    content_type: 'image/png',
+    ext: name.split('.').pop()?.toLowerCase() || 'png',
+    previewUrl: `${API_BASE}/api/fs/image?path=${encodeURIComponent(path)}`,
+    status: 'ready',
+  }
+  attachments.value.push(att)
+  // 文件大小异步补上（卡片 meta 区显示）。后端 /api/fs/image 不支持 HEAD（会返回 405 + 错误体，
+  // content-length 是错误 JSON 的长度，显示成「31 B」），改用 GET 读 blob.size；
+  // 缩略图已经由 <img> 拉过一遍，浏览器缓存命中，等于白拿。
+  fetch(att.previewUrl as string)
+    .then(r => (r.ok ? r.blob() : null))
+    .then(b => { if (b && b.size > 0) att.size = b.size })
+    .catch(() => { /* ignore */ })
+  stickBottom.value = true
+  taRef.value?.focus()
+}
+// 主动取待入队的截图：小窗/主窗的 RightPanel 挂载时机晚于截图完成（ready 门控 + store 拉取），
+// 单靠 push 会丢；挂载后取一次即可补上
+async function pullPendingShot() {
+  const take = (window as any).electronAPI?.fairy?.takeShot
+  if (!take) return
+  try {
+    const p = await take(_shotScope())
+    if (p) addShotAttachment(p)
+  } catch { /* ignore */ }
+}
 function bindFairyShot() {
   if (_fairyShotBound) return
   const ea = (window as any).electronAPI
   if (!ea?.on) return
   _fairyShotBound = true
-  const addShotAttachment = (path: string) => {
-    if (!path) return
-    // 同一张截图不重复堆叠（重复收到同路径事件时忽略）
-    if (attachments.value.some(a => a.path === path)) return
-    const name = path.split(/[\\/]/).pop() || '截图.png'
-    const att: ChatAttachment = {
-      id: crypto.randomUUID(),
-      name,
-      path,
-      size: 0,
-      content_type: 'image/png',
-      ext: name.split('.').pop()?.toLowerCase() || 'png',
-      previewUrl: `${API_BASE}/api/fs/image?path=${encodeURIComponent(path)}`,
-      status: 'ready',
-    }
-    attachments.value.push(att)
-    // 文件大小异步补上（卡片 meta 区显示）；HEAD 失败保持 0 → 显示为 '0 B' 也可接受
-    fetch(att.previewUrl as string, { method: 'HEAD' })
-      .then(r => {
-        const len = +(r.headers.get('content-length') || 0)
-        if (len > 0) att.size = len
-      })
-      .catch(() => { /* ignore */ })
-    stickBottom.value = true
-    taRef.value?.focus()
-  }
   ea.on('fairy:shot', async ({ path }: { path: string }) => {
     if (!path) return
     try {
@@ -3820,6 +3904,8 @@ onMounted(async () => {
   })
   // —— 精灵球截图提问监听（主窗去向）——
   bindFairyShot()
+  void pullPendingShot()
+  window.addEventListener('focus', () => { void pullPendingShot() })
 })
 // 消息列表变化 / 流式停止后扫描挂载 viz 占位
 watch(() => [renderItems.value.length, convs.streaming], () => {
@@ -4391,7 +4477,7 @@ onBeforeUnmount(() => {
 
                       <!-- 流式正文（仅流式中，带光标）—— 始终在过程框内流式显示 -->
                       <div v-if="isStreamingMsg(ch.msg) && trimMsgContent(ch.msg.content)" class="bubble markdown"><ChatBody :content="trimMsgContent(ch.msg.content)" :streaming="true" :extAPI="extAPI" /></div>
-                      <div v-else-if="isStreamingMsg(ch.msg) && !hasTools(ch.idx) && !(ch.msg.reasoning || '').trim()" class="bubble streaming-placeholder">
+                      <div v-else-if="isStreamingMsg(ch.msg) && !hasTools(ch.idx) && !(ch.msg.reasoning || '').trim() && ch.idx === turnLastAssistantIdx(it)" class="bubble streaming-placeholder">
                         <span class="stream-cursor">▌</span>
                       </div>
                       <!-- 非末条正文（停止后留在过程框里，未被提出） -->
@@ -4531,7 +4617,7 @@ onBeforeUnmount(() => {
       </Teleport>
 
       <!-- 聊天附件文件预览器（复用已有 FileViewer 组件） -->
-      <FileViewer :canvas-id="null" :file="chatViewerFile" @close="chatViewerFile = null" />
+      <FileViewer :canvas-id="chatViewerCanvasId" :file="chatViewerFile" @close="closeChatViewer" />
 
       <div class="chat-input" :class="{ 'drop-hover': chatDropHover }"
            @dragenter.prevent="onChatDragEnter" @dragover.prevent
@@ -5167,7 +5253,7 @@ onBeforeUnmount(() => {
 /* 用户消息泡泡额外样式 */
 .bubble.user-bubble { color: rgba(var(--text-rgb), 0.95); }
 .bubble.user-bubble.markdown a { color: #ffd088; }
-.bubble.user-bubble.markdown code { background: var(--code-tint-strong); color: var(--code-ink); }
+.bubble.user-bubble.markdown code { background: transparent; color: var(--code-ink); }
 .bubble.user-bubble.markdown blockquote { background: rgba(var(--surface-rgb), 0.08); border-left-color: rgba(255,208,136,0.5); }
 
 /* 流式占位泡泡（只有光标闪烁） */
@@ -5295,7 +5381,7 @@ onBeforeUnmount(() => {
 .chat-attach .chat-att-name {
   font-size: calc(12px * var(--font-scale));
   max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  color: rgb(var(--text-rgb));
+  color: var(--green-ink);
 }
 .chat-attach .chat-att-size {
   font-size: calc(10px * var(--font-scale)); opacity: .6;
@@ -5676,32 +5762,32 @@ onBeforeUnmount(() => {
 
 /* —— 助手消息下的工具行 —— */
 .tool-row { margin-top: 5px; display: flex; flex-direction: column; gap: 3px; }
-.tr-summary { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 9px; background: rgba(var(--accent-rgb), 0.08); border: 1px solid rgba(var(--accent-rgb), 0.22); cursor: pointer; font-size: calc(11px * var(--font-scale)); color: rgba(var(--text-rgb), 0.72); user-select: none; width: fit-content; max-width: 100%; transition: background .15s; }
+.tr-summary { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 9px; background: rgba(var(--accent-rgb), 0.08); border: 1px solid rgba(var(--accent-rgb), 0.22); cursor: pointer; font-size: calc(11px * var(--font-scale)); color: rgba(var(--text-rgb), 0.72); user-select: none; width: 100%; max-width: 100%; transition: background .15s; }
 .tr-summary:hover { background: rgba(var(--accent-rgb), 0.18); }
 .tr-summary:hover .tr-chev { color: var(--accent-ink); }
 .tr-summary.open { background: rgba(var(--accent-rgb), 0.22); border-color: rgba(var(--accent-rgb), 0.45); color: rgba(var(--text-rgb), 0.95); }
 .tr-summary.open .tr-chev { color: var(--accent-ink); }
 .tr-summary.running { border-color: rgba(var(--accent-rgb), 0.55); background: rgba(var(--accent-rgb), 0.12); color: var(--accent-ink); }
 .tr-summary.running .tr-icon { color: var(--accent-ink); }
-.tr-summary-name { font-weight: 500; color: rgba(var(--text-rgb), 0.92); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 180px; }
+.tr-summary-name { flex: 1 1 auto; min-width: 0; font-weight: 500; color: rgba(var(--text-rgb), 0.92); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tr-status { font-size: calc(10px * var(--font-scale)); opacity: .72; flex-shrink: 0; }
 .tr-items { display: flex; flex-direction: column; gap: 3px; padding-left: 2px; }
 .tr-ico { font-size: calc(11px * var(--font-scale)); }
-.tr-count { font-size: calc(11px * var(--font-scale)); color: rgba(var(--text-rgb), 0.65); margin-left: auto; padding-right: 4px; }
+.tr-count { font-size: calc(11px * var(--font-scale)); color: rgba(var(--text-rgb), 0.65); margin-left: auto; padding-right: 4px; flex-shrink: 0; }
 .tr-label { opacity: .75; }
 .tr-list { display: inline-flex; gap: 2px; flex-wrap: wrap; max-width: 220px; overflow: hidden; }
 .tr-chip { font-size: calc(10px * var(--font-scale)); padding: 1px 5px; border-radius: 4px; background: rgba(var(--shadow-rgb), 0.16); color: rgba(var(--text-rgb), 0.7); white-space: nowrap; }
 .tr-chip.more { background: rgba(var(--accent-rgb), 0.2); color: var(--accent-ink); }
-.tr-chev { color: rgba(var(--text-rgb), 0.58); font-size: calc(10px * var(--font-scale)); margin-left: 3px; transition: color .15s; }
+.tr-chev { color: rgba(var(--text-rgb), 0.58); font-size: calc(10px * var(--font-scale)); margin-left: 3px; flex-shrink: 0; transition: color .15s; }
 .tr-item { display: flex; flex-direction: column; gap: 2px; }
-.tr-pill { display: flex; align-items: center; gap: 5px; padding: 2px 7px; border-radius: 7px; background: rgba(var(--shadow-rgb), 0.18); border: 1px solid rgba(var(--surface-rgb), 0.08); cursor: pointer; font-size: calc(10.5px * var(--font-scale)); color: rgba(var(--text-rgb), 0.85); user-select: none; }
+.tr-pill { display: flex; align-items: center; gap: 5px; padding: 2px 7px; border-radius: 7px; background: rgba(var(--shadow-rgb), 0.18); border: 1px solid rgba(var(--surface-rgb), 0.08); cursor: pointer; font-size: calc(10.5px * var(--font-scale)); color: rgba(var(--text-rgb), 0.85); user-select: none; max-width: 100%; }
 .tr-pill:hover { background: rgba(var(--shadow-rgb), 0.2); border-color: rgba(var(--accent-rgb), 0.3); }
 .tr-pill.running { border-color: rgba(var(--accent-rgb), 0.55); background: rgba(var(--accent-rgb), 0.1); color: var(--accent-ink); }
 .tr-pill.expanded { border-color: rgba(var(--accent-rgb), 0.4); }
-.tr-icon { width: 11px; text-align: center; font-size: calc(10px * var(--font-scale)); transition: transform .3s; }
+.tr-icon { width: 11px; flex-shrink: 0; text-align: center; font-size: calc(10px * var(--font-scale)); transition: transform .3s; }
 .tr-icon.spinning { display: inline-block; animation: tiSpin .8s linear infinite; }
 @keyframes tiSpin { to { transform: rotate(360deg); } }
-.tr-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tr-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tr-toggle { color: rgba(var(--text-rgb), 0.58); font-size: calc(10px * var(--font-scale)); flex-shrink: 0; }
 .tr-detail { padding-left: 12px; border-left: 2px solid rgba(var(--accent-rgb), 0.2); margin-top: 2px; display: flex; flex-direction: column; gap: 3px; }
 .tr-block { padding: 3px 7px; border-radius: 5px; background: rgba(var(--shadow-rgb), 0.15); border: 1px solid rgba(var(--surface-rgb), 0.07); font-size: calc(10.5px * var(--font-scale)); }
@@ -5709,8 +5795,8 @@ onBeforeUnmount(() => {
 .tr-arg-streaming { display: inline-flex; align-items: center; gap: 5px; color: var(--accent-ink); font-size: calc(10px * var(--font-scale)); }
 .tr-arg-streaming-wrap { display: flex; flex-direction: column; gap: 2px; }
 .tr-streaming-args { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: calc(10px * var(--font-scale)); max-height: 180px; overflow-y: auto; color: rgb(var(--text-rgb)); opacity: .9; padding: 0 0 10px; }
-.tr-filename { color: var(--green-ink); font-size: calc(10px * var(--font-scale)); font-family: Consolas, monospace; max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: middle; }
-.tr-filename-mini { color: var(--green-ink); font-size: calc(9.5px * var(--font-scale)); font-family: Consolas, monospace; max-width: 100px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: middle; }
+.tr-filename { color: var(--green-ink); font-size: calc(10px * var(--font-scale)); font-family: Consolas, monospace; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: middle; }
+.tr-filename-mini { color: var(--green-ink); font-size: calc(9.5px * var(--font-scale)); font-family: Consolas, monospace; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: middle; }
 .tr-block-title { font-size: calc(9.5px * var(--font-scale)); opacity: .65; margin-bottom: 1px; font-family: Consolas, monospace; }
 .tr-block pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: calc(10px * var(--font-scale)); max-height: 180px; overflow-y: auto; }
 .ti-spinner { width: 9px; height: 9px; border-radius: 50%; border: 1.5px solid rgba(var(--accent-rgb), 0.25); border-top-color: var(--accent); animation: tiSpin .8s linear infinite; flex-shrink: 0; display: inline-block; }
@@ -5824,12 +5910,22 @@ onBeforeUnmount(() => {
 .bubble.markdown li { margin: 2px 0; line-height: 1.55; }
 .bubble.markdown li > ul, .bubble.markdown li > ol { margin: 2px 0; }
 
-/* —— 行内代码 —— */
+/* —— 行内代码（去掉背景填充色，仅保留等宽字体与文字色） —— */
 .bubble.markdown code {
   font-family: Consolas, "Courier New", monospace; font-size: calc(11.5px * var(--font-scale));
-  background: var(--code-tint-strong); padding: 1px 5px; border-radius: 4px; color: var(--code-ink);
+  background: transparent; padding: 1px 5px; border-radius: 4px; color: var(--code-ink);
   word-break: break-word;
 }
+
+/* 消息内可点击的工作区文件引用：用绿色与蓝色超链接区分，手型 + 下划线 */
+.bubble.markdown .chat-file-ref {
+  cursor: pointer; color: var(--green-ink);
+  text-decoration: underline; text-underline-offset: 2px;
+}
+.bubble.markdown .chat-file-ref code {
+  background: transparent; padding: 0 2px; border-radius: 3px; color: inherit;
+}
+.bubble.markdown .chat-file-ref:hover { opacity: 0.82; }
 
 /* —— 代码块 —— */
 .bubble.markdown pre {
@@ -5894,7 +5990,14 @@ onBeforeUnmount(() => {
   background: var(--code-tint-strong); font-weight: 600;
   border-bottom: 2px solid rgba(var(--surface-rgb), 0.4); white-space: nowrap;
 }
-.bubble.markdown tbody tr:nth-child(even) td { background: var(--code-tint-pre); }
+/* 正文行统一使用表格底色，不做隔行变色 */
+
+/* 科技白主题：对话区表格底色调浅，避免偏深的蓝灰块 */
+html[data-theme="tech-white"] .bubble.markdown table { background: rgba(var(--surface-rgb), 0.03); }
+html[data-theme="tech-white"] .bubble.markdown th { background: rgba(var(--surface-rgb), 0.09); }
+html[data-theme="tech-white"] .bubble.markdown th,
+html[data-theme="tech-white"] .bubble.markdown td { border-color: rgba(var(--surface-rgb), 0.16); }
+html[data-theme="tech-white"] .bubble.markdown th { border-bottom-color: rgba(var(--surface-rgb), 0.28); }
 
 /* —— 图片 —— */
 .bubble.markdown img { max-width: 100%; border-radius: 6px; margin: 4px 0; border: 1px solid rgba(var(--surface-rgb), 0.1); display: inline-block; }

@@ -302,6 +302,8 @@ _RAW_EXT_MIME = {
     "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
     "ppt": "application/vnd.ms-powerpoint",
     "pdf": "application/pdf",
+    "html": "text/html; charset=utf-8",
+    "htm": "text/html; charset=utf-8",
 }
 _RAW_MAX_BYTES = 50 * 1024 * 1024
 
@@ -310,7 +312,7 @@ _RAW_MAX_BYTES = 50 * 1024 * 1024
 def raw_canvas_file(cid: int, path: str = "", v: int = 0):
     """返回工作区内二进制文件原始字节（供内置查看器渲染图片/Office/PDF）。
 
-    仅支持 _RAW_EXT_MIME 白名单扩展名，≤50MB；路径经 _resolve_under 防穿越。
+    仅支持 _RAW_EXT_MIME 白名单扩展名，≤50MB；路径经 _resolve_under 规范化。
     """
     wd = _require_wd(cid)
     p = workspace._resolve_under(wd, path)
@@ -386,7 +388,7 @@ def run_canvas_file(cid: int, req: FileDeleteReq):
 
     - .py → 启动 Python 控制台会话：返回 session_id，前端接入控制台浮窗（输入输出 / 停止 / 运行）；
     - 其他 → 用系统默认程序打开（等价资源管理器双击）。
-    路径先经 _resolve_under 校验，确保落在工作区内（防路径穿越）。
+    路径经 _resolve_under 规范化，不再限制在工作区内。
     """
     wd = _require_wd(cid)
     p = workspace._resolve_under(wd, req.path)
