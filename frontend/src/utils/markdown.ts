@@ -501,6 +501,20 @@ function _isFileRefRef(ref: string): boolean {
   return /[\\/]/.test(ref) || FILE_REF_EXTS.has(ext)
 }
 
+/** 判断行内代码文本是否像一个目录引用（绝对路径、末段无已知文件扩展名） */
+function _isDirRefRef(ref: string): boolean {
+  if (!ref || ref.length > 200) return false
+  const absolute = /^[A-Za-z]:[\\/]/.test(ref) || ref.startsWith('//') || ref.startsWith('/')
+  if (!absolute) return false
+  if (/[\s'"<>|]/.test(ref)) return false
+  const seg = ref.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || ''
+  if (!seg) return false
+  const dot = seg.lastIndexOf('.')
+  if (dot < 0) return true
+  const ext = seg.slice(dot + 1).toLowerCase()
+  return !FILE_REF_EXTS.has(ext)
+}
+
 function _postChatAttachments(html: string): string {
   let out = html
 
@@ -564,16 +578,23 @@ function _postChatAttachments(html: string): string {
     if (!ref) return m
     // 整段就是文件引用
     if (_isFileRefRef(ref)) {
-      return `<span class="chat-file-ref" data-ref="${escAttrValue(ref)}"><code>${inner}</code></span>`
+      return `<span class="chat-file-ref" data-ref="${escAttrValue(ref)}" data-kind="file"><code>${inner}</code></span>`
     }
-    // 混合代码段（如 `scene_algorithm.md §12`）：按空白拆出其中的文件名 token 单独可点击
+    // 整段就是目录引用（文件夹地址）
+    if (_isDirRefRef(ref)) {
+      return `<span class="chat-file-ref" data-ref="${escAttrValue(ref)}" data-kind="dir"><code>${inner}</code></span>`
+    }
+    // 混合代码段（如 `scene_algorithm.md §12`）：按空白拆出其中的文件名/目录 token 单独可点击
     const tokens = ref.split(/(\s+)/)
     const parts: string[] = []
     let wrapped = false
     for (const tok of tokens) {
       if (!tok || /^\s+$/.test(tok)) { parts.push(tok); continue }
       if (_isFileRefRef(tok)) {
-        parts.push(`<span class="chat-file-ref" data-ref="${escAttrValue(tok)}">${tok}</span>`)
+        parts.push(`<span class="chat-file-ref" data-ref="${escAttrValue(tok)}" data-kind="file">${tok}</span>`)
+        wrapped = true
+      } else if (_isDirRefRef(tok)) {
+        parts.push(`<span class="chat-file-ref" data-ref="${escAttrValue(tok)}" data-kind="dir">${tok}</span>`)
         wrapped = true
       } else {
         parts.push(tok)

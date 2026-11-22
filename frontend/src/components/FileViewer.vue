@@ -19,6 +19,7 @@
           {{ mode === 'edit' ? '👁 预览' : '✏️ 编辑' }}
         </button>
         <button class="fv-btn" @click.stop="openSystem" title="用系统默认程序打开">↗️ 打开</button>
+        <button class="fv-btn" @click.stop="openExplorer" title="在资源管理器中打开所在目录">📂 目录</button>
       </div>
       <!-- 关闭按钮固定在窗口右上角（不随标题栏内容流动） -->
       <button class="fv-close" @click.stop="requestClose" title="关闭（Esc）"><AppIcon name="x" /></button>
@@ -619,6 +620,21 @@ async function openSystem() {
     }
   } catch (e: any) {
     alert('打开失败：' + (e?.message || e))
+  }
+}
+
+async function openExplorer() {
+  const f = props.file
+  const cid = props.canvasId
+  if (!f) return
+  try {
+    if (cid != null) {
+      await api.canvases.fileExplorer(cid, f.path)
+    } else {
+      await api.fs.openExplorer(f.path)
+    }
+  } catch (e: any) {
+    alert('打开资源管理器失败：' + (e?.message || e))
   }
 }
 

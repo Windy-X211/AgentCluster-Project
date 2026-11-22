@@ -405,6 +405,34 @@ def run_canvas_file(cid: int, req: FileDeleteReq):
     return {"kind": "open", **r}
 
 
+@router.post("/{cid}/file/explorer")
+def explorer_canvas_file(cid: int, req: FileDeleteReq):
+    """在系统资源管理器中打开：目录直接打开；文件打开父目录并选中该文件。"""
+    wd = _require_wd(cid)
+    p = workspace._resolve_under(wd, req.path)
+    if not p or not p.exists():
+        raise HTTPException(404, "路径不存在")
+    import subprocess, os as _os, platform
+    try:
+        if p.is_dir():
+            if _os.name == "nt":
+                _os.startfile(str(p))  # type: ignore[attr-defined]
+            elif platform.system().lower() == "darwin":
+                subprocess.Popen(["open", str(p)])
+            else:
+                subprocess.Popen(["xdg-open", str(p)])
+        else:
+            if _os.name == "nt":
+                subprocess.Popen(["explorer.exe", "/select,", str(p)])
+            elif platform.system().lower() == "darwin":
+                subprocess.Popen(["open", "-R", str(p)])
+            else:
+                subprocess.Popen(["xdg-open", str(p.parent)])
+    except Exception as e:
+        raise HTTPException(500, f"打开资源管理器失败：{e}")
+    return {"ok": True, "path": str(p)}
+
+
 class PyInputReq(BaseModel):
     text: str = ""
 

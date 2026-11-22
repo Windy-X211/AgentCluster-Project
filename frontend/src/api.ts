@@ -179,6 +179,8 @@ export const api = {
       req(`/canvases/${id}/file/delete`, { method: 'POST', body: JSON.stringify({ path }) }),
     fileRun: (id: number, path: string) =>
       req<any>(`/canvases/${id}/file/run`, { method: 'POST', body: JSON.stringify({ path }) }),
+    fileExplorer: (id: number, path: string) =>
+      req<any>(`/canvases/${id}/file/explorer`, { method: 'POST', body: JSON.stringify({ path }) }),
     filePyInput: (id: number, sid: string, text: string) =>
       req<any>(`/canvases/${id}/file/pyconsole/${sid}/input`, { method: 'POST', body: JSON.stringify({ text }) }),
     filePyStop: (id: number, sid: string, force = false) =>
@@ -238,6 +240,9 @@ export const api = {
     // 在资源管理器中打开文件所在位置并选中该文件
     reveal: async (path: string) =>
       req<any>(`/fs/reveal?path=` + encodeURIComponent(path), { method: 'POST' }),
+    // 在系统资源管理器中打开：目录直接打开，文件选中所在目录
+    openExplorer: async (path: string) =>
+      req<any>(`/fs/open-explorer?path=` + encodeURIComponent(path), { method: 'POST' }),
   },
   convs: {
     list: () => req<any[]>('/conversations'),

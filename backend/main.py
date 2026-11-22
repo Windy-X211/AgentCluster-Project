@@ -1018,6 +1018,40 @@ def fs_reveal(path: str = ""):
     return {"ok": True, "path": str(fp)}
 
 
+@app.post("/api/fs/open-explorer")
+def fs_open_explorer(path: str = ""):
+    """在系统文件资源管理器中打开：目录直接打开；文件则打开其父目录并选中该文件。"""
+    if not path:
+        raise HTTPException(400, "path required")
+    try:
+        fp = _safe_resolve(path)
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(403, f"path 不可访问：{path}")
+    if not fp.exists():
+        raise HTTPException(404, f"路径不存在：{path}")
+    import platform, subprocess
+    try:
+        if fp.is_dir():
+            if os.name == "nt":
+                os.startfile(str(fp))  # type: ignore[attr-defined]
+            elif platform.system().lower() == "darwin":
+                subprocess.Popen(["open", str(fp)])
+            else:
+                subprocess.Popen(["xdg-open", str(fp)])
+        else:
+            if os.name == "nt":
+                subprocess.Popen(["explorer.exe", "/select,", str(fp)])
+            elif platform.system().lower() == "darwin":
+                subprocess.Popen(["open", "-R", str(fp)])
+            else:
+                subprocess.Popen(["xdg-open", str(fp.parent)])
+    except Exception as e:
+        raise HTTPException(500, f"打开资源管理器失败：{e}")
+    return {"ok": True, "path": str(fp)}
+
+
 if __name__ == "__main__":
     import uvicorn
     # access_log=False：健康检查 3s 轮询 + /events 长连接全量打 access log 是日志膨胀主因

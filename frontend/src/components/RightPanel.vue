@@ -3744,6 +3744,52 @@ async function openChatFileRef(ref: string) {
   chatViewerFile.value = { path: abs, name: baseName, size: 0 }
 }
 
+/** 在工作区项目树里按引用名查找目录节点：优先相对路径全等，其次按目录名匹配（取路径最短者） */
+function _findWorkspaceDir(nodes: any[], ref: string): any | null {
+  const norm = (s: string) => (s || '').replace(/\\/g, '/').toLowerCase()
+  const refNorm = norm(ref)
+  const refBase = refNorm.split('/').pop() || ''
+  const flat: any[] = []
+  const walk = (list: any[]) => {
+    for (const n of list || []) {
+      if (!n) continue
+      flat.push(n)
+      if (n.children?.length) walk(n.children)
+    }
+  }
+  walk(nodes)
+  const exact = flat.find(n => n.is_dir && norm(n.rel || n.path) === refNorm)
+  if (exact) return exact
+  const base = flat.filter(n => n.is_dir && norm(n.name) === refBase)
+  return base.sort((a, b) => String(a.path).length - String(b.path).length)[0] || null
+}
+
+/** 点击消息内的文件夹地址：解析到绝对路径后直接在系统资源管理器中打开 */
+async function openChatDirRef(ref: string) {
+  const conv = convs.currentData() as any
+  const absolute = /^[A-Za-z]:[\\/]/.test(ref) || ref.startsWith('//') || ref.startsWith('/')
+  let abs = ref
+  if (!absolute) {
+    const cid: number | null = conv?.canvas_id ?? null
+    if (cid != null) {
+      try {
+        const res: any = await api.canvases.workspace(cid, -1)
+        const hit = _findWorkspaceDir(res?.tree || [], ref)
+        if (hit) abs = hit.path
+      } catch { /* 树拉取失败 → 仍按工作区拼接 */ }
+    }
+    if (abs === ref) {
+      const base = conv?.workdir || settings.data?.default_workdir || ''
+      abs = base ? `${base.replace(/[\\/]+$/, '')}/${ref.replace(/^[\\/]+/, '')}` : ref
+    }
+  }
+  try {
+    await api.fs.openExplorer(abs)
+  } catch (e: any) {
+    alert('打开资源管理器失败：' + (e?.message || e))
+  }
+}
+
 /** 聊天消息内附件点击事件委托（冒泡到 document 处理，支持 v-html 渲染的附件卡片） */
 function onChatAttachClick(e: MouseEvent) {
   const t = e.target as HTMLElement
@@ -3753,7 +3799,9 @@ function onChatAttachClick(e: MouseEvent) {
   if (refEl) {
     e.stopPropagation()
     const ref = (refEl.getAttribute('data-ref') || '').trim()
-    if (ref) openChatFileRef(ref)
+    const kind = refEl.getAttribute('data-kind') || ''
+    if (ref && kind === 'dir') openChatDirRef(ref)
+    else if (ref) openChatFileRef(ref)
     return
   }
   // 从目标向上找 chat-attach 或 chat-img-wrap 祖先
@@ -5926,6 +5974,8 @@ onBeforeUnmount(() => {
   background: transparent; padding: 0 2px; border-radius: 3px; color: inherit;
 }
 .bubble.markdown .chat-file-ref:hover { opacity: 0.82; }
+/* 文件夹地址：绿色系不变，虚线下划线与文件引用区分 */
+.bubble.markdown .chat-file-ref[data-kind="dir"] { text-decoration-style: dashed; }
 
 /* —— 代码块 —— */
 .bubble.markdown pre {
