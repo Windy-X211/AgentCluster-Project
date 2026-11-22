@@ -42,7 +42,11 @@ async function load() {
     loading.value = false
   }
 }
-onMounted(load)
+// 进入面板（点进依赖安装 Tab）时自动刷新：先展示缓存快照，再自动重新扫描+安装
+onMounted(async () => {
+  await load()
+  reload()
+})
 
 const refreshLoading = ref(false)
 const reloadMsg = ref<{ type: 'ok' | 'warn' | 'err'; text: string } | null>(null)
@@ -147,7 +151,7 @@ function columnSummary(entries: { key: string; deps: DepEntry }[]) {
     <div v-if="reloadMsg" class="reload-msg" :class="reloadMsg.type">{{ reloadMsg.text }}</div>
 
     <!-- 加载 / 错误 -->
-    <div v-if="loading && !data" class="dep-empty">加载中…</div>
+    <div v-if="(loading || refreshLoading) && !data" class="dep-empty">{{ refreshLoading ? '⟳ 正在扫描并安装依赖…' : '加载中…' }}</div>
     <div v-else-if="error" class="dep-empty err">加载失败：{{ error }}</div>
     <div v-else-if="!data" class="dep-empty">暂无数据</div>
 
