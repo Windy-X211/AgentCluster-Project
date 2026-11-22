@@ -235,6 +235,9 @@ export const api = {
     },
     run: async (path: string) =>
       req<any>(`/fs/run?path=` + encodeURIComponent(path), { method: 'POST' }),
+    // 在资源管理器中打开文件所在位置并选中该文件
+    reveal: async (path: string) =>
+      req<any>(`/fs/reveal?path=` + encodeURIComponent(path), { method: 'POST' }),
   },
   convs: {
     list: () => req<any[]>('/conversations'),

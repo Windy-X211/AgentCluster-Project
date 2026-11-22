@@ -659,6 +659,32 @@ function closeLightbox() {
   lightboxOpen.value = false
   setTimeout(() => { lightboxSrc.value = null }, 200)
 }
+/** 从 lightboxSrc（/api/fs/image?path=…）解析出本地文件绝对路径；非本地图片返回 null */
+const lightboxFilePath = computed<string | null>(() => {
+  const src = lightboxSrc.value || ''
+  const m = src.match(/[?&]path=([^&]+)/)
+  if (!m) return null
+  try { return decodeURIComponent(m[1]) } catch { return m[1] }
+})
+/** 标题栏显示名：本地文件取文件名；网络图片取 URL 末段；其余兜底"图片预览" */
+const lightboxTitle = computed<string>(() => {
+  const fp = lightboxFilePath.value
+  if (fp) return fp.split(/[\\/]/).pop() || fp
+  const src = lightboxSrc.value || ''
+  if (/^https?:/i.test(src)) {
+    try {
+      const u = new URL(src)
+      const last = decodeURIComponent(u.pathname.split('/').pop() || '')
+      return last || u.hostname
+    } catch { return src }
+  }
+  return '图片预览'
+})
+async function revealLightboxFile() {
+  const fp = lightboxFilePath.value
+  if (!fp) return
+  try { await api.fs.reveal(fp) } catch (e) { console.error('[lightbox] 打开文件位置失败:', e) }
+}
 function onLightboxKey(e: KeyboardEvent) {
   if (!lightboxOpen.value) return
   if (e.key === 'Escape') { e.stopImmediatePropagation(); closeLightbox() }
@@ -4481,7 +4507,8 @@ onBeforeUnmount(() => {
              :style="{ left: lightboxX + 'px', top: lightboxY + 'px', width: lightboxW + 'px', height: lightboxH + 'px' }">
           <div class="lb-titlebar" @mousedown="onLbDragStart">
             <span class="lb-titlebar-icon"><AppIcon name="image" /></span>
-            <span class="lb-titlebar-text">图片预览 <span class="lb-zoom-pct">{{ Math.round(lbScale * 100) }}%</span></span>
+            <span class="lb-titlebar-text"><span class="lb-titlebar-name" :title="lightboxFilePath || lightboxTitle">{{ lightboxTitle }}</span> <span class="lb-zoom-pct">{{ Math.round(lbScale * 100) }}%</span></span>
+            <button v-if="lightboxFilePath" class="lb-reveal" type="button" @mousedown.stop @click.stop="revealLightboxFile" title="打开文件位置"><AppIcon name="folder-open" /></button>
             <button class="lb-close" type="button" @mousedown.stop @click.stop="closeLightbox" title="关闭 (Esc)"><AppIcon name="x" /></button>
           </div>
           <div class="lb-body" ref="lbBodyRef"
@@ -6142,6 +6169,16 @@ onBeforeUnmount(() => {
   transition: background .12s, border-color .12s, color .12s;
 }
 .lb-close:hover { background: rgba(255,80,80,0.22); border-color: rgba(255,80,80,0.48); color: #ff9090; }
+.lb-titlebar-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.lb-reveal {
+  width: 24px; height: 24px; border-radius: 6px; flex-shrink: 0;
+  background: transparent; border: 1px solid transparent;
+  color: rgb(var(--text-rgb)); opacity: 0.85;
+  cursor: pointer; font-size: calc(12px * var(--font-scale)); line-height: 1;
+  display: inline-flex; align-items: center; justify-content: center;
+  transition: background .12s, border-color .12s, color .12s, opacity .12s;
+}
+.lb-reveal:hover { background: rgba(var(--accent-rgb), 0.18); border-color: rgba(var(--accent-rgb), 0.35); color: rgb(var(--accent)); opacity: 1; }
 .lb-body {
   flex: 1;
   padding: 8px;

@@ -995,6 +995,41 @@ def fs_run(path: str = ""):
     return {"ok": True, "path": str(fp)}
 
 
+@app.post("/api/fs/reveal")
+def fs_reveal(path: str = ""):
+    """在系统资源管理器中打开文件所在位置并选中该文件（Windows explorer /select,；macOS open -R）。"""
+    if not path:
+        raise HTTPException(400, "path required")
+    fp = _P(path)
+    if not fp.is_absolute():
+        # 相对路径（模型常给 workdir 内相对引用）→ 逐个工作区根尝试拼接，命中才放行
+        for r in _collect_workdir_roots():
+            try:
+                cand = (r / path).resolve()
+            except Exception:
+                continue
+            if cand.exists():
+                fp = cand
+                break
+    try:
+        fp = fp.resolve()
+    except Exception:
+        raise HTTPException(403, f"path 不可访问：{path}")
+    if not fp.exists():
+        raise HTTPException(404, f"文件不存在：{path}")
+    import platform, subprocess
+    try:
+        if os.name == "nt":
+            subprocess.Popen(["explorer", "/select,", str(fp)])
+        elif platform.system().lower() == "darwin":
+            subprocess.Popen(["open", "-R", str(fp)])
+        else:
+            subprocess.Popen(["xdg-open", str(fp.parent)])
+    except Exception as e:
+        raise HTTPException(500, f"打开文件位置失败：{e}")
+    return {"ok": True, "path": str(fp)}
+
+
 if __name__ == "__main__":
     import uvicorn
     # access_log=False：健康检查 3s 轮询 + /events 长连接全量打 access log 是日志膨胀主因
