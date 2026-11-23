@@ -494,6 +494,7 @@ const bubbleMap = computed<Map<number, { chunks: BubbleChunk[]; streaming: boole
           toolArgs: {},
           toolPhase: liveTC.phase,
           toolStreamingArgs: liveTC.streamingArgs,
+          toolFileName: extractToolFileName(liveTC.name, { _raw: liveTC.streamingArgs }),
         })
         perStreaming.set(aid, true)
       }
@@ -5481,8 +5482,8 @@ defineExpose({ viewportRef, computeNodeBbox })
 .b-tool-icon { width: 12px; flex-shrink: 0; text-align: center; font-size: calc(11px * var(--font-scale)); transition: transform .3s; }
 .b-tool-icon.spinning { display: inline-block; animation: tiSpin .8s linear infinite; }
 @keyframes tiSpin { to { transform: rotate(360deg); } }
-.b-tool-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
-.b-tool-fn { color: var(--success-light); font-size: calc(10px * var(--font-scale)); font-family: Consolas, monospace; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: middle; flex-shrink: 0; }
+.b-tool-label { flex: 1; min-width: 0; white-space: normal; word-break: break-word; font-weight: 500; }
+.b-tool-fn { color: var(--success-light); font-size: calc(10px * var(--font-scale)); font-family: Consolas, monospace; word-break: break-all; }
 .b-tool-status-text { font-size: calc(10px * var(--font-scale)); opacity: .65; flex-shrink: 0; }
 
 /* —— 气泡内 Markdown —— */

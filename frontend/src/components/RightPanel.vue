@@ -1588,7 +1588,11 @@ const visibleMsgs = computed(() => {
   // 边界标记插在它所覆盖区间的末尾（split = 该次压缩覆盖的共享历史终点下标）之后。
   const state = cur != null ? (conv.value as any)?.agent_compactions?.[String(cur)] : null
   const entries = state
-    ? (Array.isArray(state) ? state : [state]).filter((e: any) => e?.summary_msg)
+    ? (Array.isArray(state) ? state : [state])
+        .filter((e: any) => e?.summary_msg)
+        // 按 split 去重：兜底历史数据 / 旧版本回放残留的重复卡片
+        .filter((e: any, i: number, arr: any[]) =>
+          arr.findIndex((x: any) => Number(x.split) === Number(e.split)) === i)
     : []
   // split 是后端落库 conv.messages 的原始下标；水合后 c.messages 数组下标与原始不一致
   // （tool 消息被提取为 tool_call/tool_result 配对、数组变长），用 _rawIdx（水合时打的
@@ -3512,61 +3516,9 @@ async function commitRenameCanvas() {
  * @param type 'summary' 用于摘要行，'detail' 用于详情行
  * @returns 格式化后的文件路径
  */
-function formatFilePath(path: string, type: 'summary' | 'detail'): string {
-  if (!path) return '';
-  
-  // 根据CSS中的max-width和font-size估算最大字符数
-  let maxChars: number;
-  if (type === 'summary') {
-    // .tr-filename: max-width: 200px; font-size: calc(10px * var(--font-scale))
-    maxChars = Math.floor(200 / 10); // 20
-  } else {
-    // .tr-filename-mini: max-width: 160px; font-size: calc(9.5px * var(--font-scale))
-    maxChars = Math.floor(160 / 9.5); // 16
-  }
-  
-  // 如果路径短于等于最大字符数，直接返回
-  if (path.length <= maxChars) {
-    return path;
-  }
-  
-  // 提取文件名（路径的最后一部分）
-  const lastSlashIndex = Math.max(
-    path.lastIndexOf('\\'),
-    path.lastIndexOf('/')
-  );
-  
-  let fileName = '';
-  let pathPrefix = '';
-  
-  if (lastSlashIndex !== -1) {
-    fileName = path.substring(lastSlashIndex + 1);
-    pathPrefix = path.substring(0, lastSlashIndex + 1); // 包含斜杠
-  } else {
-    // 没有斜杠，整个路径就是文件名
-    fileName = path;
-    pathPrefix = '';
-  }
-  
-  // 如果文件名本身就超过了最大字符数，那就只返回文件名的末尾部分
-  if (fileName.length >= maxChars) {
-    // 如果即使是文件名也太长，就截断文件名的末尾
-    return fileName.substring(0, maxChars - 3) + '...';
-  }
-  
-  // 计算可以用于路径前缀的字符数
-  // 需要留出3个字符给省略号，以及文件名本身
-  const availableForPrefix = maxChars - 3 - fileName.length;
-  
-  if (availableForPrefix <= 0) {
-    // 空间不够显示路径前缀，只显示省略号+文件名
-    return '...' + fileName;
-  }
-  
-  // 取路径前缀的开头availableForPrefix个字符
-  const prefixPart = pathPrefix.substring(0, Math.min(pathPrefix.length, availableForPrefix));
-  
-  return prefixPart + '...' + fileName;
+function formatFilePath(path: string, _type: 'summary' | 'detail'): string {
+  // 文件名/路径完整展示，不再按字符数截断；超长部分由 CSS 自动换行
+  return path || '';
 }
 
 // —— 画布列表拖拽排序 ——
@@ -5817,7 +5769,7 @@ onBeforeUnmount(() => {
 .tr-summary.open .tr-chev { color: var(--accent-ink); }
 .tr-summary.running { border-color: rgba(var(--accent-rgb), 0.55); background: rgba(var(--accent-rgb), 0.12); color: var(--accent-ink); }
 .tr-summary.running .tr-icon { color: var(--accent-ink); }
-.tr-summary-name { flex: 1 1 auto; min-width: 0; font-weight: 500; color: rgba(var(--text-rgb), 0.92); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tr-summary-name { flex: 1 1 auto; min-width: 0; font-weight: 500; color: rgba(var(--text-rgb), 0.92); white-space: normal; word-break: break-word; }
 .tr-status { font-size: calc(10px * var(--font-scale)); opacity: .72; flex-shrink: 0; }
 .tr-items { display: flex; flex-direction: column; gap: 3px; padding-left: 2px; }
 .tr-ico { font-size: calc(11px * var(--font-scale)); }
@@ -5835,7 +5787,7 @@ onBeforeUnmount(() => {
 .tr-icon { width: 11px; flex-shrink: 0; text-align: center; font-size: calc(10px * var(--font-scale)); transition: transform .3s; }
 .tr-icon.spinning { display: inline-block; animation: tiSpin .8s linear infinite; }
 @keyframes tiSpin { to { transform: rotate(360deg); } }
-.tr-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tr-name { flex: 1; min-width: 0; white-space: normal; word-break: break-word; }
 .tr-toggle { color: rgba(var(--text-rgb), 0.58); font-size: calc(10px * var(--font-scale)); flex-shrink: 0; }
 .tr-detail { padding-left: 12px; border-left: 2px solid rgba(var(--accent-rgb), 0.2); margin-top: 2px; display: flex; flex-direction: column; gap: 3px; }
 .tr-block { padding: 3px 7px; border-radius: 5px; background: rgba(var(--shadow-rgb), 0.15); border: 1px solid rgba(var(--surface-rgb), 0.07); font-size: calc(10.5px * var(--font-scale)); }
@@ -5843,8 +5795,8 @@ onBeforeUnmount(() => {
 .tr-arg-streaming { display: inline-flex; align-items: center; gap: 5px; color: var(--accent-ink); font-size: calc(10px * var(--font-scale)); }
 .tr-arg-streaming-wrap { display: flex; flex-direction: column; gap: 2px; }
 .tr-streaming-args { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: calc(10px * var(--font-scale)); max-height: 180px; overflow-y: auto; color: rgb(var(--text-rgb)); opacity: .9; padding: 0 0 10px; }
-.tr-filename { color: var(--green-ink); font-size: calc(10px * var(--font-scale)); font-family: Consolas, monospace; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: middle; }
-.tr-filename-mini { color: var(--green-ink); font-size: calc(9.5px * var(--font-scale)); font-family: Consolas, monospace; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: middle; }
+.tr-filename { color: var(--green-ink); font-size: calc(10px * var(--font-scale)); font-family: Consolas, monospace; word-break: break-all; }
+.tr-filename-mini { color: var(--green-ink); font-size: calc(9.5px * var(--font-scale)); font-family: Consolas, monospace; word-break: break-all; }
 .tr-block-title { font-size: calc(9.5px * var(--font-scale)); opacity: .65; margin-bottom: 1px; font-family: Consolas, monospace; }
 .tr-block pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: calc(10px * var(--font-scale)); max-height: 180px; overflow-y: auto; }
 .ti-spinner { width: 9px; height: 9px; border-radius: 50%; border: 1.5px solid rgba(var(--accent-rgb), 0.25); border-top-color: var(--accent); animation: tiSpin .8s linear infinite; flex-shrink: 0; display: inline-block; }

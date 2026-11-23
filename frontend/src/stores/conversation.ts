@@ -1205,6 +1205,10 @@ export const useConvStore = defineStore('conv', {
           if (seq === 0 && !othersStreaming) {
             // 基底重置：丢弃本地半截状态，从 send 时刻快照 + 全量重放重建（幂等，可反复重入）
             c.messages = JSON.parse(JSON.stringify(myRun.base_conv?.messages || []))
+            // 压缩卡片一并对齐快照基底，避免回放 CX 把旧卡片重复 push
+            if (myRun.base_conv?.agent_compactions) {
+              c.agent_compactions = JSON.parse(JSON.stringify(myRun.base_conv.agent_compactions))
+            }
           }
           this.streamingConvIds.add(cid)
           if (!this._runAgents[cid]) this._runAgents[cid] = new Set()
@@ -1405,7 +1409,10 @@ export const useConvStore = defineStore('conv', {
         // 基底重置一次：取最早开始运行的 send 时刻快照（公共前缀），其余运行从 0 补播
         const c = this.list.find(x => x.id === cid) as any
         if (c && runs[0]?.base_conv) {
-          c.messages = hydrateHistoryMsgs(JSON.parse(JSON.stringify(runs[0].base_conv.messages || [])))
+          const bc = runs[0].base_conv
+          c.messages = hydrateHistoryMsgs(JSON.parse(JSON.stringify(bc.messages || [])))
+          // 同步对齐 send 时刻的压缩卡片基底：只重置消息会让回放 CX 重复 push 旧卡片
+          if (bc.agent_compactions) c.agent_compactions = JSON.parse(JSON.stringify(bc.agent_compactions))
         }
         this._sendError[cid] = false
         await Promise.all(runs.map(async (run) => {
@@ -1765,6 +1772,14 @@ export const useConvStore = defineStore('conv', {
       }
     },
 
+    /** 高亮自愈：输出 / 工具行到达时，若发言者已不在高亮集合（异常轮次、F: 摘除、
+     *  SPK_DONE 误清等），按当前串/并行模式补回，避免"气泡在正常输出但节点不高亮"。 */
+    _ensureSpeaker(cid: number, agentId: number | null) {
+      if (agentId == null) return
+      const sa = this._speakingAgents[cid]
+      if (!sa || !sa.has(agentId)) this._setSpeaker(cid, agentId)
+    },
+
     _handleLine(c: any, line: string, runKey?: string) {
       const cid = c.id
       const msgs: RichMsg[] = c.messages || []
@@ -1900,6 +1915,7 @@ export const useConvStore = defineStore('conv', {
         const text = stripContinueTag(_unesc(tagged.body))
         console.log('[RN] 收到思考增量 len=' + text.length + ', 预览=' + text.slice(0, 40).replace(/\n/g, '\\n'))
         // 按行级 agent 归属续写（不盲取末尾）：串并穿插输出下末尾可能是其他 agent 的消息
+        this._ensureSpeaker(cid, lineAgent)
         const own = _resumableAssistantOf(msgs, lineAgent)
         if (own) {
           own.reasoning = (own.reasoning || '') + text
@@ -1912,6 +1928,7 @@ export const useConvStore = defineStore('conv', {
       } else if (line.startsWith('T:')) {
         // 对方开始输出文字 → 结束指向它的 call 连线流动
         this._callTargetOutputted(cid)
+        this._ensureSpeaker(cid, lineAgent)
         // 普通文字 → 追加到「行级发言者自己的」流式 assistant
         // ⚠️ 后端 _esc 转义了 payload 内的 \n/\r/\\，这里用 _unesc 还原
         const text = stripContinueTag(_unesc(tagged.body))
@@ -1928,6 +1945,7 @@ export const useConvStore = defineStore('conv', {
         const name = tagged.body.trim()
         // name 位若误为调用 ID 形态，不覆盖已有工具名（保留状态 / 留空兜底）
         if (name && lineAgent != null && !_looksLikeToolCallId(name)) {
+          this._ensureSpeaker(cid, lineAgent)
           this._toolCalls[cid] = { ...(this._toolCalls[cid] ?? {}), [lineAgent]: { name, phase: 'args', streamingArgs: '' } }
         }
       } else if (line.startsWith('TD:')) {
@@ -1965,6 +1983,7 @@ export const useConvStore = defineStore('conv', {
         }
         // 参数收齐 → 阶段从 args 切到 exec（工具开始执行），同时清空流式参数
         if (lineAgent != null && tcName) {
+          this._ensureSpeaker(cid, lineAgent)
           this._toolCalls[cid] = { ...(this._toolCalls[cid] ?? {}), [lineAgent]: { name: tcName, phase: 'exec' } }
           this._toolPending[cid] = { ...(this._toolPending[cid] ?? {}), [lineAgent]: ((this._toolPending[cid] ?? {})[lineAgent] || 0) + 1 }
           if (!this._toolPendingSince[cid]) this._toolPendingSince[cid] = {}
@@ -2069,10 +2088,18 @@ export const useConvStore = defineStore('conv', {
         // entry = {summary_msg, split, ts}：把新卡片追加进该智能体的卡片列表（旧卡片保留）
         if (stAid != null && entry?.summary_msg && Number.isFinite(Number(entry?.split))) {
           if (!c.agent_compactions) c.agent_compactions = {}
-          const list = c.agent_compactions[String(stAid)]
-          if (Array.isArray(list)) list.push(entry)
-          else if (list) c.agent_compactions[String(stAid)] = [list, entry]  // 旧版单卡 → 升级为列表
-          else c.agent_compactions[String(stAid)] = [entry]
+          const aidKey = String(stAid)
+          const list = c.agent_compactions[aidKey]
+          const splitVal = Number(entry.split)
+          // 幂等：同一 split 的卡片已存在则跳过（断连续订 / 接管回放会重复投递 CX 行）
+          const exists = Array.isArray(list)
+            ? list.some((x: any) => x && Number(x.split) === splitVal)
+            : !!list && Number(list.split) === splitVal
+          if (!exists) {
+            if (Array.isArray(list)) list.push(entry)
+            else if (list) c.agent_compactions[aidKey] = [list, entry]  // 旧版单卡 → 升级为列表
+            else c.agent_compactions[aidKey] = [entry]
+          }
         }
       } else if (line.startsWith('P:')) {
         // 危险操作手动确认（设置 → 权限设置 → 操作权限 = 手动确认）：P:{json 请求}

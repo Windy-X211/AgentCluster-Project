@@ -115,6 +115,9 @@ class RunSession:
             out["base_conv"] = {
                 "id": self.base_conv.get("id"),
                 "messages": self.base_conv.get("messages", []),
+                # 快照同时带上压缩卡片基底：前端重置消息回放事件时按此对齐，
+                # 避免回放 CX 把 send 时刻之前已有的卡片重复 push 一遍
+                "agent_compactions": self.base_conv.get("agent_compactions") or {},
             }
         return out
 

@@ -1030,12 +1030,14 @@ async def chat(interface: dict, model: str, messages: list, stream: bool = False
 
 
 # —— 自动故障转移：连接断开时切换到下一个模型 ——
-# 可触发切换的 HTTP 状态码（0 = 由网络异常推导，非真实 HTTP 状态）
+# 可触发重试/切换的 HTTP 状态码（0 = 由网络异常推导，非真实 HTTP 状态）
 _RETRIABLE_STATUS = {0, 408, 409, 429, 500, 502, 503, 504}
 # 429 RPM 限流退避秒数：RPM 按分钟窗口计，立即重试必然再 429，
 # 需要等待跨越至少一个完整窗口（10+20+40=70s），耗尽后仍未恢复才切换候选或透传错误
 _429_BACKOFFS = [10, 20, 40]
-# 可触发切换的网络/传输层异常（httpx.TransportError 覆盖 connect/read/write/timeout/protocol 等）
+# 接口异常重试次数：首次调用之外再重试 3 次（共 4 次尝试），指数退避 1s/2s/4s
+_LLM_MAX_RETRIES = 3
+_LLM_RETRY_BACKOFFS = [1, 2, 4]
 
 
 async def chat_with_failover(interface: dict, model: str, messages: list, stream: bool = False,
@@ -1045,14 +1047,15 @@ async def chat_with_failover(interface: dict, model: str, messages: list, stream
 
     机制：
       - 候选模型 = [当前模型] + [interface.models[] 中其余模型]（去重、保持原始顺序）
-      - 只有 1 个候选模型 → 同一模型重试 1 次（共 2 次尝试）
-      - 有多个候选模型 → 依次尝试；连接断开 / 超时 / 5xx 时切换到下一个
+      - 接口异常（连接断开 / 超时 / 5xx / 408/409/429 等可重试错误）在重试预算内
+        先原地重试同一模型：首次之外再重试 3 次，按 1s/2s/4s 指数退避；
+        重试预算耗尽仍失败才切换到下一个候选模型
       - 429（RPM 限流）特殊处理：先退避等待（10s/20s/40s）再重试同一模型，
         退避耗尽仍未恢复才切换到下一候选；RPM 是按分钟窗口计的，立即重试必然再 429
       - 流式安全：一旦已向调用方 yield 过内容，则锁定该模型不再中途切换
         （中途切换会导致前端收到重复/交错内容），此时直接透传错误
-      - 4xx（除 408/409/429）视为请求本身非法 → 不切换，直接透传（换模型也会失败）
-      - 全部候选失败 → yield ("error", last_error) 收尾
+      - 4xx（除 408/409/429）视为请求本身非法 → 不重试，直接透传（换模型也会失败）
+      - 全部候选 / 重试预算均失败 → yield ("error", last_error) 收尾
     """
     primary = model or (interface or {}).get("default_model") or "gpt-4o-mini"
     models_list = (interface or {}).get("models") or []
@@ -1061,17 +1064,19 @@ async def chat_with_failover(interface: dict, model: str, messages: list, stream
         if m and m not in candidates:
             candidates.append(m)
 
-    # 单模型 → 重试 1 次；多模型 → 每个试一次
-    attempts = [primary, primary] if len(candidates) == 1 else candidates
-
     last_error: dict = {"status": 0, "detail": "无可用模型"}
 
     # 429 RPM 限流退避计数：跨候选共享，防止单模型场景下退避次数被重置导致无限重试
     _429_retries_left = list(_429_BACKOFFS)
 
-    for attempt_idx, try_model in enumerate(attempts):
-        is_last = (attempt_idx == len(attempts) - 1)
-        while True:  # 429 退避后重试同一模型；其他可重试错误切到下一候选
+    # 全局尝试预算：首次 + _LLM_MAX_RETRIES 次重试；跨候选共享
+    total_budget = 1 + _LLM_MAX_RETRIES
+    attempt_idx = 0
+    cand_idx = 0
+
+    while cand_idx < len(candidates):
+        try_model = candidates[cand_idx]
+        while True:  # 同一候选的退避重试；预算耗尽 / 不可重试 → break 切下一候选
             started = False    # 是否已向调用方产出过内容
             _err_kind = None   # async for 内收到的错误（None=无错误）
             _err_payload = None
@@ -1099,10 +1104,18 @@ async def chat_with_failover(interface: dict, model: str, messages: list, stream
                     await asyncio.sleep(wait)
                     continue  # 内层 while：退避后重试同一模型
                 retriable = (status in _RETRIABLE_STATUS) or status >= 500
-                if retriable and not is_last:
-                    _logger.warning("模型 %s 调用失败 (HTTP %s)，切换到下一候选模型", try_model, status)
-                    break  # 退出内层 while → 外层 for 取下一候选
-                # 不可重试 / 429 退避耗尽 / 最后一次 → 透传错误
+                if retriable:
+                    if attempt_idx < total_budget - 1:
+                        attempt_idx += 1
+                        wait = _LLM_RETRY_BACKOFFS[min(attempt_idx - 1, len(_LLM_RETRY_BACKOFFS) - 1)]
+                        _logger.warning("模型 %s 调用失败 (HTTP %s)，%.0f 秒后第 %d/%d 次重试",
+                                        try_model, status, wait, attempt_idx, _LLM_MAX_RETRIES)
+                        await asyncio.sleep(wait)
+                        continue  # 内层 while：退避后重试同一模型
+                    _logger.warning("模型 %s 重试预算耗尽 (HTTP %s)，切换到下一候选模型", try_model, status)
+                    cand_idx += 1
+                    break
+                # 不可重试 / 429 退避耗尽 → 透传错误
                 yield (_err_kind, _err_payload)
                 return
             except httpx.HTTPStatusError as e:
@@ -1115,18 +1128,35 @@ async def chat_with_failover(interface: dict, model: str, messages: list, stream
                     await asyncio.sleep(wait)
                     continue  # 内层 while：重试同一模型
                 retriable = (status in _RETRIABLE_STATUS) or status >= 500
-                if retriable and not started and not is_last:
-                    _logger.warning("模型 %s HTTP %s，切换到下一候选模型", try_model, status)
-                    break  # 退出内层 while → 外层 for 取下一候选
+                if retriable and not started:
+                    if attempt_idx < total_budget - 1:
+                        attempt_idx += 1
+                        wait = _LLM_RETRY_BACKOFFS[min(attempt_idx - 1, len(_LLM_RETRY_BACKOFFS) - 1)]
+                        _logger.warning("模型 %s HTTP %s，%.0f 秒后第 %d/%d 次重试",
+                                        try_model, status, wait, attempt_idx, _LLM_MAX_RETRIES)
+                        await asyncio.sleep(wait)
+                        continue  # 内层 while：重试同一模型
+                    _logger.warning("模型 %s HTTP %s 重试预算耗尽，切换到下一候选模型", try_model, status)
+                    cand_idx += 1
+                    break
                 raise
             except httpx.TransportError as e:
                 # 连接断开 / 超时 / 协议错误等传输层异常
                 last_error = {"status": 0, "detail": f"{type(e).__name__}: {e}"}
-                if not started and not is_last:
-                    _logger.warning("模型 %s 连接异常 (%s)，切换到下一候选模型", try_model, type(e).__name__)
-                    break  # 退出内层 while → 外层 for 取下一候选
+                if not started:
+                    if attempt_idx < total_budget - 1:
+                        attempt_idx += 1
+                        wait = _LLM_RETRY_BACKOFFS[min(attempt_idx - 1, len(_LLM_RETRY_BACKOFFS) - 1)]
+                        _logger.warning("模型 %s 连接异常 (%s)，%.0f 秒后第 %d/%d 次重试",
+                                        try_model, type(e).__name__, wait, attempt_idx, _LLM_MAX_RETRIES)
+                        await asyncio.sleep(wait)
+                        continue  # 内层 while：重试同一模型
+                    _logger.warning("模型 %s 连接异常 (%s) 重试预算耗尽，切换到下一候选模型",
+                                    try_model, type(e).__name__)
+                    cand_idx += 1
+                    break
                 raise
 
-    # 所有候选都失败
-    _logger.error("全部候选模型均失败（尝试 %d 次）：%s", len(attempts), last_error)
+    # 所有候选 / 重试预算都失败
+    _logger.error("全部候选模型均失败（尝试 %d 次）：%s", attempt_idx + 1, last_error)
     yield ("error", last_error)

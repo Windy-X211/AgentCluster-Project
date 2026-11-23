@@ -297,14 +297,20 @@ async def maybe_compress(conv: dict, agent: dict, interface: dict, model: str, s
             "ts": datetime.utcnow().isoformat(),
         }
         # 追加为新卡片（旧卡片保留）；旧版单卡 dict 在此升级为列表
-        entries.append(entry)
+        # 同区间重复压缩（重入 / 重复调用）→ 不重复追加，沿用最后一张卡片
+        if entries and int(entries[-1].get("split", -1)) == entry["split"]:
+            entry = entries[-1]
+            _logger.info("conv=%s agent=%s 同区间压缩重复触发，跳过追加（split=%s）",
+                         conv.get("id"), agent_id, entry["split"])
+        else:
+            entries.append(entry)
         states[str(agent_id)] = entries
         upsert("conversations", conv)
         _logger.info("conv=%s agent=%s 智能体上下文压缩：%d 条历史 → 摘要（压缩前估算 %d token，窗口 %d，压缩线 %d，累计 %d 张卡片）",
                      conv.get("id"), agent_id, len(dropped), total, window, limit, len(entries))
         return {"dropped": len(dropped), "tokens_before": total, "window": window,
                 "limit": limit, "agent_id": agent_id, "entry": entry, "entries": entries,
-                "split": entry["split"], "summary_msg": summary_msg}
+                "split": entry["split"], "summary_msg": entry["summary_msg"]}
     except Exception as e:  # 压缩任何异常都不阻断本轮对话
         _logger.warning("上下文压缩失败（忽略，继续用原历史）：%s", e)
         return None
