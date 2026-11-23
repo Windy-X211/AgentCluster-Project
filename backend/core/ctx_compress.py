@@ -141,18 +141,57 @@ def _compaction_entries(conv: dict | None, agent_id) -> list:
     return [state]
 
 
-def agent_view(conv: dict | None, agent_id) -> list:
+def _same_agent_id(v, agent_id) -> bool:
+    """宽松比较消息归属字段与智能体 id（兼容 int / str 混存）。"""
+    try:
+        return v is not None and int(v) == int(agent_id)
+    except (TypeError, ValueError):
+        return False
+
+
+def _agent_participated(conv: dict | None, agent_id) -> bool:
+    """该智能体是否在本会话留下过发言 / 被点名 / A2A 往来记录。
+
+    用于识别“旁观”智能体：下拉切到一个没参与过本会话的智能体时，它不应继承集群共享历史。
+    """
+    if not conv or agent_id is None:
+        return False
+    for m in conv.get("messages") or []:
+        if not isinstance(m, dict):
+            continue
+        if _same_agent_id(m.get("agent_id"), agent_id):
+            return True
+        if _same_agent_id(m.get("to_agent_id"), agent_id):
+            return True
+        env = m.get("envelope")
+        if isinstance(env, dict):
+            for side in ("from", "to"):
+                s = env.get(side)
+                if isinstance(s, dict) and _same_agent_id(s.get("agent_id"), agent_id):
+                    return True
+    return False
+
+
+def agent_view(conv: dict | None, agent_id, canvas: dict | None = None) -> list:
     """某智能体的有效历史视图：[最新压缩摘要] + 共享历史未压缩部分（旧卡片已折叠进最新摘要）。
 
     压缩是智能体级的：conv.messages（集群共享历史）永不改写，每个智能体在
     conv.agent_compactions[agent_id] 维护压缩卡片列表；仅最新一张卡片的
     split（该次压缩覆盖的共享历史终点下标）参与视图裁剪。
+
+    canvas 传入会话所绑的原始画布时：绑了画布但不是画布成员、且本会话从未发言的旁观
+    智能体，不继承集群共享历史——它的上下文只有自身 system prompt（长度指示器与运行时
+    历史同一口径）。纯独立对话（无画布）不做此裁剪。
     """
     if not conv:
         return []
     msgs = conv.get("messages") or []
     entries = _compaction_entries(conv, agent_id)
     latest = entries[-1] if entries else None
+    if conv.get("canvas_id") and canvas is not None:
+        from core.agent_runtime import canvas_has_agent
+        if not canvas_has_agent(canvas, agent_id) and not _agent_participated(conv, agent_id):
+            return []
     if not latest:
         return list(msgs)
     try:
@@ -174,6 +213,7 @@ def assemble_context(conv: dict, agent: dict, canvas: dict | None):
     interface = get_by("model_interfaces", agent.get("interface_id")) or (load("model_interfaces") or [{}])[0]
     model = agent.get("model") or interface.get("default_model") or "gpt-4o-mini"
     mode = "linked" if (conv or {}).get("canvas_id") else "independent"
+    _orig_canvas = canvas
     # 与 runtime 同规则：该智能体不在会话所绑画布的节点中 → 按独立对话估算，
      # 不计入该画布的集群上下文 / 规章制度（否则指示器会高估、压缩线提前触发）
     if mode == "linked" and canvas and not canvas_has_agent(canvas, agent.get("id")):
@@ -186,7 +226,7 @@ def assemble_context(conv: dict, agent: dict, canvas: dict | None):
     system_prompt = _system_prompt(agent, tools, cluster_context,
                                    canvas.get("id") if canvas else None, canvas)
     tokens = estimate_tokens(system_prompt)
-    for m in agent_view(conv, agent.get("id")):
+    for m in agent_view(conv, agent.get("id"), _orig_canvas):
         tokens += estimate_message_tokens(m)
     return {"interface": interface, "model": model, "system_prompt": system_prompt, "tokens": tokens}
 
@@ -244,6 +284,10 @@ async def maybe_compress(conv: dict, agent: dict, interface: dict, model: str, s
             return None
         msgs = conv.get("messages") or []
         agent_id = agent.get("id")
+        # 本会话从未发言的旁观智能体：没有自己的历史可压缩，直接跳过
+        # （否则会把集群共享历史误压成它的摘要卡片）。
+        if not _agent_participated(conv, agent_id):
+            return None
         states = conv.setdefault("agent_compactions", {})
         # 卡片列表（兼容旧版单卡 dict）：每次压缩「上一张最新卡片的摘要 + 其 split 之后的新上下文」
         # 一起压缩成新摘要，并追加为新卡片；旧卡片保留（前端仍可见），仅最新卡片进入 LLM 视图

@@ -70,7 +70,7 @@ def _esc(s: str) -> str:
 
 # 携带行级发言方的输出行前缀；SPEAK:/A2A:/DONE:/STOP:/RESET:/CX:/SUB:/I:/P:/心跳等
 # 信封/控制/绑定类行不打标（发言方由信封字段或既有规则解析）。
-_TAGGED_PREFIXES = ("RN:", "TS:", "TD:", "T:", "C:", "R:", "F:", "E:")
+_TAGGED_PREFIXES = ("RN:", "TS:", "TD:", "N:", "T:", "C:", "R:", "F:", "E:")
 
 
 def _tag_stream_line(line: str, agent_id) -> str:
@@ -1896,6 +1896,7 @@ async def _agent_reply_inner(conversation_id: int, agent: dict, user_input: str,
     # 对话跑，不注入该画布的集群上下文 / 规章制度（提示词里不出现别的画布的任何信息）。
     # 只保留工作区与串并行设置——工作区是会话级产出目录，与画布归属无关。
     # 放在工具构建之前：集群工具 / 接力 / 发言者前缀都随有效画布一起关掉。
+    _orig_canvas = canvas
     if mode == "linked" and canvas and not canvas_has_agent(canvas, agent.get("id")):
         canvas = canvas_scope(canvas, agent.get("id"))
         mode = "independent"
@@ -1955,7 +1956,7 @@ async def _agent_reply_inner(conversation_id: int, agent: dict, user_input: str,
     # 历史配对防护：只回灌「assistant.tool_calls 之后紧跟的 tool 结果」。
     # 旧会话可能留下没有 assistant.tool_calls 的孤立 tool 消息（快通道旧缺陷 / 手工删改），
     # 这类消息不能进入 LLM 上下文，否则模型会看到“工具已执行但自己没发过调用”的假历史。
-    for entry in _build_history_entries(agent_view(conv, agent.get("id")),
+    for entry in _build_history_entries(agent_view(conv, agent.get("id"), _orig_canvas),
                                         mode, speaker_names, agent.get("id")):
         messages.append(entry)
     messages.append({"role": "user", "content": user_input})
@@ -1977,6 +1978,24 @@ async def _agent_reply_inner(conversation_id: int, agent: dict, user_input: str,
     tool_history = []  # 本轮执行的工具列表（用于入库 assistant message 的 tool_calls 字段）
 
     max_tool_rounds = _max_tool_rounds(agent)
+    # 循环是否经"正常采纳/完成"退出（用于区分预算耗尽兜底退出，避免误发上限提醒）
+    _stopped_normally = False
+
+    def _emit_notice(text: str, kind: str) -> None:
+        """登记一条对话区可见提醒（对应前端 N: 行），并写入 conv.messages 落库。
+
+        区别于进推理区的 RN: 行、区别于报错 E: 行；刷新会话后提醒仍可见。
+        kind: round_limit（轮次上限）/ retry_limit（修正次数上限）/ tool_loop（死循环中止）。
+        """
+        entry = {
+            "role": "assistant",
+            "content": text,
+            "ts": datetime.utcnow().isoformat(),
+            "agent_id": agent.get("id"),
+            "notice": kind,
+        }
+        conv.setdefault("messages", []).append(entry)
+        messages.append({"role": "assistant", "content": text, "notice": kind})
     assistant_reasoning = ""  # 让循环外可访问
     _last_assistant_text = ""  # 让循环外可访问
 
@@ -2574,12 +2593,15 @@ async def _agent_reply_inner(conversation_id: int, agent: dict, user_input: str,
                 _tool_sig_streak = 1
 
             if _tool_sig_streak >= TOOL_LOOP_HARD_STREAK:
-                yield (f"RN:（检测到同一工具连续重复调用 {_tool_sig_streak} 轮且无进展，"
-                       f"已强制结束本轮，避免空转）\n")
+                _notice = (f"⚠️ 检测到同一工具连续重复调用 {_tool_sig_streak} 轮且无进展，"
+                           "已强制结束本轮，避免空转；请检查任务推进情况。")
+                _emit_notice(_notice, "tool_loop")
+                yield f"N:{agent.get('id')}|{_esc(_notice)}\n"
                 logger.warning("[agent_runtime] 工具级死循环被强制结束 round=%d sig=%s",
                                round_idx, _curr_tool_sig)
                 final_text_parts.append(
                     assistant_text or "（运行因检测到工具调用死循环而中止，请检查任务推进情况。）")
+                _stopped_normally = True
                 break
             if _tool_sig_streak >= TOOL_LOOP_SOFT_STREAK:
                 _tool_loop_correction = (
@@ -2784,6 +2806,7 @@ async def _agent_reply_inner(conversation_id: int, agent: dict, user_input: str,
         # 情况 A：没调用过任何工具 → 纯知识回答，直接采纳（与快通道类似）
         if not tool_history:
             final_text_parts.append(assistant_text)
+            _stopped_normally = True
             break
 
         # 情况 B：调用过工具但模型说"我做完了"
@@ -2795,6 +2818,7 @@ async def _agent_reply_inner(conversation_id: int, agent: dict, user_input: str,
             # 即使已 spawn 了接收方任务，发送方也可以自由结束——
             # 接收方会在后台继续运行并经事件缓冲把输出展示给用户。
             final_text_parts.append(assistant_text)
+            _stopped_normally = True
             break
 
         # 重新加载最新 wf（本轮工作流工具执行后 run_workflow_tool 已落盘）
@@ -2806,6 +2830,7 @@ async def _agent_reply_inner(conversation_id: int, agent: dict, user_input: str,
             if _wf.get("stage") == "DONE":
                 yield f"RN:✓ spec 验收清单全部通过，工作流完成\n"
                 final_text_parts.append(assistant_text)
+                _stopped_normally = True
                 break
             # checklist 未全部通过 → 告知剩余项，让模型继续推进
             cl = _wf.get("checklist") or []
@@ -2835,8 +2860,17 @@ async def _agent_reply_inner(conversation_id: int, agent: dict, user_input: str,
                                "。请继续按 spec 工作流机制推进（生成规格→锁定→逐项执行→勾选验收清单）。",
                 })
             if verify_retry_count >= MAX_VERIFY_RETRIES or is_last_round:
-                yield f"RN:（spec 验收重试已达上限或最后一轮，强制采纳）\n"
+                _notice_kind = "round_limit" if is_last_round else "retry_limit"
+                if _notice_kind == "round_limit":
+                    _notice = (f"⚠️ 已达到工具调用轮次上限（共 {max_tool_rounds} 轮），本轮提前结束；"
+                               "验收清单尚有未通过项，可发送「继续」接着勾选。")
+                else:
+                    _notice = (f"⚠️ 验收清单已达修正次数上限（{MAX_VERIFY_RETRIES} 轮未通过），"
+                               "本轮按当前结果采纳。")
+                _emit_notice(_notice, _notice_kind)
+                yield f"N:{agent.get('id')}|{_esc(_notice)}\n"
                 final_text_parts.append(assistant_text)
+                _stopped_normally = True
                 break
             continue
 
@@ -2844,6 +2878,7 @@ async def _agent_reply_inner(conversation_id: int, agent: dict, user_input: str,
         if workflow_mode == "goal" and _wf.get("stage") == "DONE":
             yield f"RN:✓ goal 达成度评分达标，工作流完成\n"
             final_text_parts.append(assistant_text)
+            _stopped_normally = True
             break
 
         # goal 模式：调用专属 goal_assess（替代通用 verify_completion）
@@ -2855,6 +2890,7 @@ async def _agent_reply_inner(conversation_id: int, agent: dict, user_input: str,
                 score = goal_result.get("score", 0.0)
                 yield f"RN:✓ goal 评估通过（score={score:.2f}≥阈值），目标达成\n"
                 final_text_parts.append(assistant_text)
+                _stopped_normally = True
                 break
             else:
                 score = goal_result.get("score", 0.0)
@@ -2874,12 +2910,28 @@ async def _agent_reply_inner(conversation_id: int, agent: dict, user_input: str,
                     "content": "\n".join(correction_parts) + "\n请继续推进直到达成度达标。",
                 })
                 if verify_retry_count >= MAX_VERIFY_RETRIES or is_last_round:
-                    yield f"RN:（评估重试已达上限或最后一轮，强制采纳）\n"
+                    _notice_kind = "round_limit" if is_last_round else "retry_limit"
+                    if _notice_kind == "round_limit":
+                        _notice = (f"⚠️ 已达到工具调用轮次上限（共 {max_tool_rounds} 轮），本轮提前结束。"
+                                   "目标尚未判定达成，剩余缺口仍在；可发送「继续」让其接着推进。")
+                    else:
+                        _notice = (f"⚠️ 目标已达修正次数上限（{MAX_VERIFY_RETRIES} 轮评估未通过），"
+                                   "本轮按当前结果采纳。")
+                    _emit_notice(_notice, _notice_kind)
+                    yield f"N:{agent.get('id')}|{_esc(_notice)}\n"
                     final_text_parts.append(assistant_text)
+                    _stopped_normally = True
                     break
                 continue
 
         break  # 兜底：正常情况下上面已经 break/continue 了
+
+    # 循环耗尽（未经显式采纳/完成退出）→ 轮次预算兜底结束，对话区给出可见提醒
+    if not _stopped_normally and round_idx == max_tool_rounds - 1:
+        _notice = (f"⚠️ 已达到工具调用轮次上限（共 {max_tool_rounds} 轮），本轮提前结束；"
+                   "任务可能尚未完成，可发送「继续」接着推进。")
+        _emit_notice(_notice, "round_limit")
+        yield f"N:{agent.get('id')}|{_esc(_notice)}\n"
 
     # —— 先存最终 assistant 文字 + 发 F: 给前端 ——
     # 让前端立即知道发送方已完成自己的工作（去掉节点高亮），

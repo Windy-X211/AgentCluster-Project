@@ -19,7 +19,7 @@ function _unesc(s: string): string {
 }
 
 /** 携带行级发言方的输出行前缀（顺序敏感：RN:/TS:/TD: 须在 T:/R: 之前匹配） */
-const _TAGGED_PREFIXES = ['RN:', 'TS:', 'TD:', 'T:', 'C:', 'R:', 'F:', 'E:']
+const _TAGGED_PREFIXES = ['RN:', 'TS:', 'TD:', 'N:', 'T:', 'C:', 'R:', 'F:', 'E:']
 
 /**
  * 解析行级发言方：新协议 `<PREFIX>:<agent_id>|<payload>`，首段为整数时取该行 agent_id；
@@ -120,6 +120,7 @@ export interface RichMsg {
   endedAt?: number      // 流式结束毫秒时间戳（用于计算最终用时，避免重挂载后 Date.now() 漂移）
   relay?: boolean      // 已弃用（仅历史数据兼容）；显示不再依赖它，归属只按 agent_id / a2a 信封解析
   agent_id?: number
+  notice?: string        // 上限/中止提醒标记：round_limit / retry_limit / tool_loop；独立可见气泡
   from_agent_id?: number  // a2a 信封额外字段：发送方 agent_id
   to_agent_id?: number    // 用户消息接收方：发送时下拉框选中的智能体（对话区按它过滤"接收的消息"）
   // purpose=share 的截图：data URL 直接落在 tool_result 上，前端渲染缩略图并落库到 AppData 对话记录
@@ -1890,6 +1891,14 @@ export const useConvStore = defineStore('conv', {
           if (this._toolPending[cid]) delete this._toolPending[cid][id]
           if (this._toolPendingSince[cid]) delete this._toolPendingSince[cid][id]
         }
+        return
+      }
+
+      if (line.startsWith('N:')) {
+        // 上限/中止提醒：对话区可见的独立消息（区别于进推理区的 RN:、区别于报错 E:）
+        // ⚠️ 后端 _esc 转义了载荷内的 \n/\r/\\，这里用 _unesc 还原
+        const text = stripContinueTag(_unesc(tagged.body))
+        msgs.push({ role: 'assistant', content: text, notice: 'limit', streaming: false, ts: new Date().toISOString(), agent_id: lineAgent ?? undefined })
         return
       }
 

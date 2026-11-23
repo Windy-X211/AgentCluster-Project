@@ -1667,6 +1667,12 @@ const renderItems = computed(() => {
     while (i < msgs.length && (msgs[i] as any).role !== 'user' && !(msgs[i] as any).compressed_summary) {
       const m2 = msgs[i] as any
       if (m2.role === 'tool_call' || m2.role === 'tool_result' || m2.role === 'tool') { i++; continue }
+      if (m2.notice) {
+        // 上限/中止提醒：独立可见消息，不进过程框、不作为最终正文气泡
+        children.push({ kind: 'notice', msg: m2, idx: i, side: 'left' })
+        i++
+        continue
+      }
       if (m2.role === 'a2a') {
         // 只渲染"发给当前智能体"的信封（from !== cur）；自己发出的不渲染信封卡片。
         // 显示在左/右侧由 sideOf（设置项）决定，与"是否渲染"无关。
@@ -2078,7 +2084,7 @@ function turnHasContent(turn: any): boolean {
   if (!turn) return false
   for (const ch of turn.children) {
     if (ch.kind === 'a2a') return true
-    if (ch.kind === 'a2a-plain') continue  // a2a-plain 不在过程框内，跳过
+    if (ch.kind === 'a2a-plain' || ch.kind === 'notice') continue  // a2a-plain 不在过程框内，跳过
     const m = ch.msg as any
     if ((m.reasoning || '').trim()) return true
     if (hasTools(ch.idx)) return true
@@ -2092,7 +2098,7 @@ function turnPromotedIdx(turn: any): number {
   if (!turn || isTurnActive(turn)) return -1
   for (let j = turn.children.length - 1; j >= 0; j--) {
     const ch = turn.children[j]
-    if (ch.kind === 'assistant' && trimMsgContent(ch.msg.content)) return ch.idx
+    if (ch.kind === 'assistant' && !ch.msg.notice && trimMsgContent(ch.msg.content)) return ch.idx
   }
   return -1
 }
@@ -4379,13 +4385,23 @@ onBeforeUnmount(() => {
                 </div>
               </template>
 
+              <!-- 上限/中止提醒：独立可见气泡，不进过程框、不作为最终正文 -->
+              <template v-for="ch in it.children.filter((c: any) => c.kind === 'notice')" :key="'notice-' + ch.idx">
+                <div class="notice-wrap">
+                  <div class="bubble notice-bubble">
+                    <span class="notice-ico">⚠️</span>
+                    <span class="notice-text"><ChatBody :content="trimMsgContent(ch.msg.content)" :streaming="false" :extAPI="extAPI" /></span>
+                  </div>
+                </div>
+              </template>
+
               <!-- 过程框：高度随内容自适应（封顶 260px）+ 内部滚动，整合本段全部智能体输出（顺序保持）；
                    展开时位于折叠钮下方、最终正文气泡上方 -->
               <div v-if="showProcessWindow(it)" class="process-window">
                 <div class="process-body"
                      :ref="(el) => onProcessBox(it.start, el as HTMLElement | null)"
                      @scroll.passive="onProcessScroll(it.start, $event)">
-                  <template v-for="ch in it.children.filter((c: any) => c.kind !== 'a2a-plain')" :key="ch.kind === 'a2a' ? ch.key : ('a-' + ch.idx)">
+                  <template v-for="ch in it.children.filter((c: any) => c.kind !== 'a2a-plain' && c.kind !== 'notice')" :key="ch.kind === 'a2a' ? ch.key : ('a-' + ch.idx)">
 
                     <!-- a2a 信封组：保留原两级折叠样式，作为本轮过程的一部分按顺序展示 -->
                     <div v-if="ch.kind === 'a2a'" class="a2a-group-wrap">
@@ -5737,6 +5753,18 @@ onBeforeUnmount(() => {
 .tool-card { max-width: 95%; margin: 4px 0; align-self: flex-start; border-radius: 10px; padding: 8px 12px; border: 1px solid rgba(var(--surface-rgb), 0.1); font-size: calc(12px * var(--font-scale)); }
 /* 连续 a2a 信封组：一级展开后逐条列出（嵌套缩进 + 左侧竖线提示层级） */
 .a2a-group-wrap { display: flex; flex-direction: column; gap: 4px; margin: 4px 0; min-width: 0; }
+/* 上限/中止提醒：独立可见警告气泡（不进过程框、不作为最终正文） */
+.notice-wrap { display: flex; margin: 6px 0; min-width: 0; }
+.notice-bubble {
+  display: flex; gap: 8px; align-items: flex-start; max-width: 95%;
+  background: color-mix(in srgb, var(--warn-ink, #ffcba0) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warn-ink, #ffcba0) 28%, transparent);
+  border-radius: 10px; padding: 8px 12px;
+  font-size: calc(12px * var(--font-scale)); color: var(--warn-ink, #ffcba0); line-height: 1.6;
+}
+.notice-ico { flex-shrink: 0; line-height: 1.6; }
+.notice-text { min-width: 0; }
+.notice-text :deep(.cb-md) { margin: 0; }
 .a2a-group-body { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .a2a-group-body:not(.single) { margin-left: 4px; padding-left: 10px; border-left: 2px solid rgba(var(--accent2-rgb), 0.35); }
 .a2a-group.open { border-color: rgba(var(--accent2-rgb), 0.65); }
