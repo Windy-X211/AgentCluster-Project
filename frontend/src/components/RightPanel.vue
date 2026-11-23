@@ -5132,8 +5132,8 @@ onBeforeUnmount(() => {
 .think-pill {
   display: flex; align-items: center; gap: 5px;
   padding: 2px 7px; border-radius: 7px;
-  background: rgba(var(--shadow-rgb), 0.18);
-  border: 1px solid rgba(var(--surface-rgb), 0.08);
+  background: rgba(var(--accent2-rgb), 0.08);
+  border: 1px solid rgba(var(--accent2-rgb), 0.18);
   cursor: pointer; font-size: calc(10.5px * var(--font-scale));
   color: rgba(var(--text-rgb), 0.85); user-select: none;
   transition: background .15s, border-color .15s;
@@ -6134,7 +6134,7 @@ html[data-theme="tech-white"] .bubble.markdown th { border-bottom-color: rgba(va
 /* —— 文件操作历史还原对话框 —— */
 .modal-backdrop {
   position: fixed; inset: 0;
-  background: rgba(var(--shadow-rgb), 0.55);
+  background: rgba(var(--shadow-rgb), 0.5);
   backdrop-filter: blur(4px);
   -webkit-backdrop-filter: blur(4px);
   display: flex; align-items: center; justify-content: center;
