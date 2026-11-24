@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount, onDeactivated } from 'vue'
+import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount, onDeactivated, onActivated } from 'vue'
 import { useCanvasStore, useAgentStore, useConvStore, useSettingsStore, useLayoutStore } from '@/stores'
 import { api } from '@/api'
 import { toolLabel, extractToolFileName, toolFileNameOf, cyclicWindow, stripContinueTag, type ToolCallPhase } from '@/stores/conversation'
@@ -369,7 +369,7 @@ const bubbleConv = computed(() => {
 type BubbleChunk = {
   kind: 'reasoning' | 'call' | 'text' | 'tool'
   text?: string
-  streaming?: boolean        // reasoning 专用：正在流式 → 单行流水；否则不显示
+  streaming?: boolean        // reasoning：正在流式 → 单行流水；text：正在追加 → 跳过 Markdown 缓存
   toolName?: string
   toolRunning?: boolean
   toolArgs?: any
@@ -377,6 +377,27 @@ type BubbleChunk = {
   toolPhase?: 'args' | 'exec'
   toolFileName?: string      // 文件操作类工具：文件名
   toolStreamingArgs?: string // 参数流式中：累计的原始 JSON 片段
+}
+
+/** 气泡文本缓存：消息对象在整个运行期是稳定的（token 只改字段内容），
+ *  但 bubbleMap 每来一个 token 就会重算一次。历史消息的文本压根没变，
+ *  却要重新跑 stripContinueTag/_stripAnno 正则 + trim（成本与文本长度成正比）——
+ *  会话涨到 1700 条 / 270 万字符时，每个 token 光这些正则就要几毫秒到几十毫秒。
+ *  这里按「消息对象 → 字段 → (原始字符串引用, 结果)」记忆：原始字符串没换对象就直接复用，
+ *  只重算正在流式追加的那一条。顺带让下游 renderMarkdown 拿到的是同一份字符串对象，
+ *  缓存命中判定保持 O(1)。 */
+type _TextMemo = { raw: string; text: string }
+const _chunkTextMemo = new WeakMap<object, Map<string, _TextMemo>>()
+function memoChunkText(m: any, field: 'reasoning' | 'content', make: (raw: string) => string): string {
+  const raw = (m as any)?.[field]
+  const rawStr = typeof raw === 'string' ? raw : ''
+  let perMsg = _chunkTextMemo.get(m)
+  if (!perMsg) { perMsg = new Map(); _chunkTextMemo.set(m, perMsg) }
+  const hit = perMsg.get(field)
+  if (hit && hit.raw === rawStr) return hit.text
+  const text = make(rawStr)
+  perMsg.set(field, { raw: rawStr, text })
+  return text
 }
 
 /** 预计算所有 agent 的气泡数据（单次遍历消息，避免 N×O(M) 的模板内重复计算） */
@@ -427,7 +448,11 @@ const bubbleMap = computed<Map<number, { chunks: BubbleChunk[]; streaming: boole
 
     // 1. 自己的深度思考
     if (m.role === 'assistant' && m.streaming && (m as any).reasoning?.trim()) {
-      chunks.push({ kind: 'reasoning', text: _stripAnno(stripContinueTag((m as any).reasoning)), streaming: true })
+      chunks.push({
+        kind: 'reasoning',
+        text: memoChunkText(m, 'reasoning', s => _stripAnno(stripContinueTag(s))),
+        streaming: true,
+      })
       perStreaming.set(aid, true)
     }
 
@@ -458,7 +483,12 @@ const bubbleMap = computed<Map<number, { chunks: BubbleChunk[]; streaming: boole
 
     // 3. 正文回复
     if (m.role === 'assistant' && (m.content || '').trim()) {
-      chunks.push({ kind: 'text', text: stripContinueTag(m.content).trim() })
+      chunks.push({
+        kind: 'text',
+        text: memoChunkText(m, 'content', s => stripContinueTag(s).trim()),
+        // 正在追加的那条不走 Markdown 缓存：文本每个 token 都变，缓存只会白占内存
+        streaming: m.streaming === true,
+      })
       if (m.streaming) perStreaming.set(aid, true)
     }
 
@@ -4613,23 +4643,45 @@ watch(() => bubbleConv.value?.id, async (id) => {
   requestAnimationFrame(scrollAllBubblesToBottom)
 }, { immediate: true })
 
-// 流式过程中持续贴底（token 逐段到达时 key 可能不变的兜底）
-// 用 rAF 自调度替代 while+setInterval：浏览器每帧最多跑一次，不强制 nextTick 重渲染
+// 流式过程中持续贴底（token 逐段到达时 key 可能不变的兜底）。
+// ⚠️ 必须是「全局单例」循环：这个 watcher 每次发言者切换都会重入，
+// 若把 rafId 放在局部闭包里，旧循环永远停不下来——一次运行里接力几十轮，
+// 就会堆出几十条 rAF 循环，每条每帧都 querySelectorAll + 读 scrollHeight
+// （强制同步重排），CPU 随运行时长线性上涨，最终整个界面卡死。
+// 另外降到 ~20fps（每 3 帧一次）：贴底是文本滚动，肉眼无差别，重排量却少 2/3。
+let bubbleFollowRaf = 0
+let bubbleFollowSkip = 0
+function stopBubbleFollow() {
+  if (bubbleFollowRaf) { cancelAnimationFrame(bubbleFollowRaf); bubbleFollowRaf = 0 }
+  bubbleFollowSkip = 0
+}
+function startBubbleFollow() {
+  if (bubbleFollowRaf) return          // 已在跑：不重复起循环
+  const step = () => {
+    bubbleFollowRaf = 0
+    if (!convs.streaming || boardRef.value == null) return
+    if (++bubbleFollowSkip < 3) { bubbleFollowRaf = requestAnimationFrame(step); return }
+    bubbleFollowSkip = 0
+    scrollBubblesToBottom(true)
+    bubbleFollowRaf = requestAnimationFrame(step)
+  }
+  bubbleFollowRaf = requestAnimationFrame(step)
+}
+
 watch(() => [convs.streaming, convs.speakingAgent] as const, async ([sp], oldVal) => {
   const prevSp = oldVal?.[0]
   if (sp && !prevSp) resetBubbleStick()
-  if (!sp) return
-  let rafId = 0
-  const tick = () => {
-    if (!convs.streaming) return
-    scrollBubblesToBottom(true)
-    rafId = requestAnimationFrame(tick)
-  }
-  rafId = requestAnimationFrame(tick)
+  if (!sp) { stopBubbleFollow(); return }
+  startBubbleFollow()
   // 下一帧立即滚一次（内容刚到位）
   await nextTick()
   scrollBubblesToBottom(true)
 })
+
+// 组件卸载 / 被 KeepAlive 停用时收掉循环，避免后台空转；重新激活且仍在流式则续上
+onBeforeUnmount(stopBubbleFollow)
+onDeactivated(stopBubbleFollow)
+onActivated(() => { if (convs.streaming) startBubbleFollow() })
 
 // 暴露 viewportRef 给父组件（钉住模式下 WorkspaceOverlay 要嵌入 viewport 内部）
 defineExpose({ viewportRef, computeNodeBbox })
@@ -4848,7 +4900,7 @@ defineExpose({ viewportRef, computeNodeBbox })
                 </div>
               </template>
               <template v-else>
-                <span class="b-text markdown" v-html="renderMarkdown(chunk.text)"></span>
+                <span class="b-text markdown" v-html="renderMarkdown(chunk.text, { cache: !chunk.streaming })"></span>
               </template>
             </div>
           </div>

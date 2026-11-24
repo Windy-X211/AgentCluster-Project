@@ -24,7 +24,9 @@ const props = defineProps<{
 const segs = computed(() => parseVizSegments(props.content || ''))
 
 function mdHtml(text?: string): string {
-  return renderMarkdownSegment(text || '')
+  // 流式中：正文每个 token 都在变，渲染结果不缓存（否则大量中途快照会把
+  // 已完成消息的缓存挤出去，缓存等于没有）
+  return renderMarkdownSegment(text || '', { cache: !props.streaming })
 }
 </script>
 

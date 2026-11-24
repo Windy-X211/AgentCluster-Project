@@ -406,29 +406,95 @@ function _renderOnce(src: string): string {
   return restoreMath(_autoOpenExternalInNewTab(sanitizeHtml(html)), segs)
 }
 
+/* ============================================================
+ * 渲染结果缓存（LRU）
+ *
+ * 背景：画布/聊天区在流式期间会以「token 频率」重跑渲染函数。已结束消息的文本
+ * 根本没变，却每来一个 token 就被 marked + 消毒 + KaTeX 重新解析一次——成本与
+ * 历史文本总量成正比，会话越长大越卡（1715 条 / 270 万字符时单次重渲染可达
+ * 数百 ms）。
+ *
+ * 这里按「源文本」缓存 HTML：命中直接返回同一份字符串对象，既省掉整轮解析，
+ * 也让 v-html 的新旧值严格相等，Vue 的 patch 会跳过 DOM 写入（不再重建气泡）。
+ * 预算按源文本字符数控制，避免大历史把内存吃掉。
+ *
+ * ⚠️ 正在流式的那一条必须传 { cache: false }：它的文本每个 token 都在变，
+ * 每条都是新 key、且体积很大（单条可达上百 KB），一旦入缓存会以每秒数 MB 的
+ * 速度把稳定的历史挤出去，缓存就彻底失效了。
+ * ============================================================ */
+const MD_CACHE_MAX_ENTRIES = 1600
+const MD_CACHE_MAX_CHARS = 16 * 1024 * 1024
+const _mdCache = new Map<string, string>()   // Map 的插入顺序即 LRU 顺序
+let _mdCacheChars = 0
+
+export interface RenderMarkdownOptions {
+  /** 默认 true。流式（内容每个 token 都在变）时传 false，避免污染缓存 */
+  cache?: boolean
+}
+
+/** 等价于 String#trim，但"本来就没有空白"时返回原字符串引用。
+ *  这一点很关键：缓存 key 是同一份字符串对象时，V8 只需算一次 hash，
+ *  命中判定才是 O(1)；否则每个 token 都要对 170KB 的文本重新算 hash。 */
+function _trimFast(s: string): string {
+  if (!s) return s
+  if (s.charCodeAt(0) > 32 && s.charCodeAt(s.length - 1) > 32) return s
+  return s.trim()
+}
+
+function _mdCacheGet(src: string): string | undefined {
+  const hit = _mdCache.get(src)
+  if (hit !== undefined) {
+    // 命中 → 移到队尾（最近使用）
+    _mdCache.delete(src)
+    _mdCache.set(src, hit)
+  }
+  return hit
+}
+
+function _mdCachePut(src: string, html: string): void {
+  if (src.length > MD_CACHE_MAX_CHARS) return      // 单条超大：不入缓存，免得挤掉别的
+  if (_mdCache.has(src)) return
+  _mdCache.set(src, html)
+  _mdCacheChars += src.length
+  while (_mdCache.size > MD_CACHE_MAX_ENTRIES || _mdCacheChars > MD_CACHE_MAX_CHARS) {
+    const oldest = _mdCache.keys().next()
+    if (oldest.done) break
+    _mdCache.delete(oldest.value)
+    _mdCacheChars -= oldest.value.length
+  }
+}
+
 /** Markdown → 安全 HTML。异常时返回转义后的原文，避免 v-html 出现裸内容。 */
-export function renderMarkdown(text: string | undefined | null): string {
-  const src = (text || '').trim()
+export function renderMarkdown(text: string | undefined | null, opts?: RenderMarkdownOptions): string {
+  const src = _trimFast(text || '')
   if (!src) return ''
+  const useCache = opts?.cache !== false
+  if (useCache) {
+    const cached = _mdCacheGet(src)
+    if (cached !== undefined) return cached
+  }
+  let html: string
   try {
     // 流式时内容可能不完整，先做补丁修复
-    return _renderOnce(src)
+    html = _renderOnce(src)
   } catch (e) {
     // 备用：尝试不带补丁直接解析
     try {
       const { text: withPh, segs } = extractMathSegments(src)
-      const html = marked.parse(withPh, { async: false }) as string
-      return restoreMath(_autoOpenExternalInNewTab(sanitizeHtml(html)), segs)
+      html = restoreMath(_autoOpenExternalInNewTab(
+        sanitizeHtml(marked.parse(withPh, { async: false }) as string)), segs)
     } catch {
-      return escHtml(src).replace(/\n/g, '<br>')
+      html = escHtml(src).replace(/\n/g, '<br>')
     }
   }
+  if (useCache) _mdCachePut(src, html)
+  return html
 }
 
 /** 仅渲染纯 Markdown 片段（不做 viz 协议分段）——供 ChatBody 逐段渲染 md 用。
  *  viz 段由 ChatBody 以 Vue 组件方式渲染，避免 v-html 整体重建销毁组件。 */
-export function renderMarkdownSegment(text: string | undefined | null): string {
-  const html = renderMarkdown(text)
+export function renderMarkdownSegment(text: string | undefined | null, opts?: RenderMarkdownOptions): string {
+  const html = renderMarkdown(text, opts)
   return html ? _postChatAttachments(html) : html
 }
 
@@ -437,7 +503,7 @@ export function renderMarkdownSegment(text: string | undefined | null): string {
  *   - `/api/fs/image?path=...` 的 <img> → 加 data-chat-img 标记，供外层做缩略图+点击灯箱
  * 产出的 HTML 仍通过 sanitizeHtml，保证安全。
  */
-export function renderChatMarkdown(text: string | undefined | null): string {
+export function renderChatMarkdown(text: string | undefined | null, opts?: RenderMarkdownOptions): string {
   // —— viz 协议：若含 ```viz:type 代码块或裸 __viz__ JSON，分段渲染 ——
   const src = (text || '')
   if (hasVizSegment(src)) {
@@ -445,7 +511,7 @@ export function renderChatMarkdown(text: string | undefined | null): string {
     let out = ''
     for (const s of segs) {
       if (s.kind === 'md') {
-        const html = renderMarkdown(s.text || '')
+        const html = renderMarkdown(s.text || '', opts)
         out += html ? _postChatAttachments(html) : ''
       } else if (s.error) {
         // JSON 解析失败（自动修复也无效）：静态失败框（无交互，无需挂载 Vue 组件）
@@ -471,7 +537,7 @@ export function renderChatMarkdown(text: string | undefined | null): string {
     return out
   }
   // —— 普通消息：原逻辑 ——
-  const html = renderMarkdown(src)
+  const html = renderMarkdown(src, opts)
   if (!html) return html
   return _postChatAttachments(html)
 }

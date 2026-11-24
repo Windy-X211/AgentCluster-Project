@@ -1940,17 +1940,17 @@ export const useConvStore = defineStore('conv', {
         // 深度思考流式增量 → 实时累加到当前流式 assistant 的 reasoning 字段
         // ⚠️ 后端 _esc 转义了 payload 内的 \n/\r/\\，这里用 _unesc 还原
         const text = stripContinueTag(_unesc(tagged.body))
-        console.log('[RN] 收到思考增量 len=' + text.length + ', 预览=' + text.slice(0, 40).replace(/\n/g, '\\n'))
+        // ⚠️ 这里曾经每条增量两行 console.log：一条推理流就是上万次调用，
+        // 而 Electron 主进程会把渲染进程的 console 用 appendFileSync 同步落盘
+        // （实测 28 分钟写 4 万行 / 5.7MB），直接把主进程拖到卡死。保持静默。
         // 按行级 agent 归属续写（不盲取末尾）：串并穿插输出下末尾可能是其他 agent 的消息
         this._ensureSpeaker(cid, lineAgent)
         const own = _resumableAssistantOf(msgs, lineAgent)
         if (own) {
           own.reasoning = (own.reasoning || '') + text
-          console.log('[RN] 已累加到本 agent 的流式消息，累计总长=' + (own.reasoning || '').length)
         } else {
           // 思考先于正文到达（快通道常见）→ 先开一条流式 assistant 承接思考
           msgs.push({ role: 'assistant', content: '', reasoning: text, streaming: true, ts: new Date().toISOString(), startedAt: Date.now(), agent_id: lineAgent ?? undefined })
-          console.log('[RN] 懒创建新的 assistant 来承接思考')
         }
       } else if (line.startsWith('T:')) {
         // 对方开始输出文字 → 结束指向它的 call 连线流动
