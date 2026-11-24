@@ -464,29 +464,36 @@ const MUTATING_FILE_TOOLS = new Set([
  *  用于参数流式阶段：JSON 还没闭合（如 '{"path": "/foo/ba'），
  *  正则允许引号未闭合，能拿到已流出的部分路径，让工具名旁立即显示文件名。
  *  捕获到的内容用 JSON.parse 解码（补闭合引号），正确处理 `\\` 等转义（Windows 路径 C:\Users）。 */
-const _RAW_PATH_RE = /"(?:path|file_path|file)"\s*:\s*"((?:[^"\\]|\\.)*)"?/
-function _extractPathFromRaw(rawArgs: string): string {
+const _RAW_PATH_RE = /"(path|file_path|file|root)"\s*:\s*"((?:[^"\\]|\\.)*)"?/g
+function _extractPathFromRaw(rawArgs: string, keys?: string[]): string {
   if (!rawArgs) return ''
-  const m = _RAW_PATH_RE.exec(rawArgs)
-  if (!m || !m[1]) return ''
-  const val = m[1]
-  try { return JSON.parse('"' + val + '"').trim() }
-  catch { return val.trim() }
+  for (const m of rawArgs.matchAll(_RAW_PATH_RE)) {
+    if (keys && !keys.includes(m[1])) continue
+    const val = m[2]
+    if (!val) continue
+    try { return JSON.parse('"' + val + '"').trim() }
+    catch { return val.trim() }
+  }
+  return ''
 }
 
 /** 从工具参数中提取文件相关路径，用于在工具行名后显示"（文件名）"
- *  - file.* 类：取 path / file_path 参数
+ *  - file.* 类：取 path / file_path / file / root 参数
  *  - 其他工具：取 path / file / file_path 参数（如 browser_control screenshot 也有 file 字段）
  *  - 流式未完成阶段：从 args._raw（原始 JSON 片段）正则提取已流出的路径
+ *  - args.fileName：调用方已记住的路径（流式窗口截断后仍可用）优先返回
  */
 export function extractToolFileName(toolName: string | undefined, args: any): string {
   if (!toolName) return ''
   const clean = _sanitizeToolName(toolName)
   if (!clean) return ''
   if (args && typeof args === 'object') {
-    // 文件操作类工具 → 优先 path
+    // 调用方已解析/记住的路径（工具行在流式阶段滚动更新时用它保持文件名不闪断）
+    const fn = args.fileName
+    if (typeof fn === 'string' && fn.trim()) return fn.trim()
+    // 文件操作类工具 → 优先 path / 目录类工具取 root
     if (FILE_TOOL_NAMES.has(clean)) {
-      const p = args.path || args.file_path || args.file
+      const p = args.path || args.file_path || args.file || args.root
       if (typeof p === 'string' && p.trim()) return p.trim()
     }
     // 通用兜底：很多工具返回 file 字段（如 screenshot），或者有 path 参数
@@ -494,11 +501,21 @@ export function extractToolFileName(toolName: string | undefined, args: any): st
     if (typeof f === 'string' && f.trim()) return f.trim()
     // 流式未完成阶段：JSON 还没闭合，从原始片段正则提取已流出的路径
     if (typeof args._raw === 'string' && args._raw) {
-      const p = _extractPathFromRaw(args._raw)
+      const p = _extractPathFromRaw(args._raw, FILE_TOOL_NAMES.has(clean)
+        ? ['path', 'file_path', 'file', 'root'] : ['path', 'file_path', 'file'])
       if (p) return p
     }
   }
   return ''
+}
+
+/** 工具行的文件名：优先用流式阶段记住的 fileName（TD 首尾窗口滚动后仍保留），
+ *  否则从参数（含未闭合的 _raw 片段）现算。工具行各个渲染点统一走这里。 */
+export function toolFileNameOf(t: any): string {
+  if (!t) return ''
+  const sticky = typeof t.fileName === 'string' ? t.fileName.trim() : ''
+  if (sticky) return sticky
+  return extractToolFileName(t.name, t.args && typeof t.args === 'object' ? t.args : {})
 }
 
 /** 循环窗口：按固定窗口大小 W 把长字符串切成"一行一行覆盖"的效果。
@@ -559,6 +576,7 @@ export interface ToolCallPhase {
   name: string
   phase: 'args' | 'exec'
   streamingArgs?: string   // 参数流式中：累计到当前的原始 JSON 字符串片段
+  fileName?: string        // 参数里解析出的文件路径：一旦识别即记住，不再随流式窗口/阶段变化丢失
 }
 
 // ============ 落库历史水合：后端落库格式 → 渲染格式（tool_call/tool_result） ============
@@ -1955,14 +1973,24 @@ export const useConvStore = defineStore('conv', {
         // name 位若误为调用 ID 形态，不覆盖已有工具名（保留状态 / 留空兜底）
         if (name && lineAgent != null && !_looksLikeToolCallId(name)) {
           this._ensureSpeaker(cid, lineAgent)
-          this._toolCalls[cid] = { ...(this._toolCalls[cid] ?? {}), [lineAgent]: { name, phase: 'args', streamingArgs: '' } }
+          // 工具行要挂在同 agent 的 assistant 下才渲染得出来：模型"只调工具、还没吐正文"
+          // 时先补一条空占位当锚点，否则整条工具行（含文件名）要等 C: 才出现。
+          // 参数收齐时 C: 会复用这条占位，不会多出空泡泡。
+          if (!_resumableAssistantOf(msgs, lineAgent)) {
+            msgs.push({ role: 'assistant', content: '', streaming: true, ts: new Date().toISOString(), startedAt: Date.now(), agent_id: lineAgent })
+          }
+          this._toolCalls[cid] = { ...(this._toolCalls[cid] ?? {}), [lineAgent]: { name, phase: 'args', streamingArgs: '', fileName: '' } }
         }
       } else if (line.startsWith('TD:')) {
         // 参数增量（accumulated 是累计到当前的原始 JSON 字符串）→ 实时更新
         const accumulated = _unesc(tagged.body)
         if (lineAgent != null && (this._toolCalls[cid] ?? {})[lineAgent]) {
           const tc = (this._toolCalls[cid] ?? {})[lineAgent]
-          this._toolCalls[cid] = { ...(this._toolCalls[cid] ?? {}), [lineAgent]: { ...tc, streamingArgs: accumulated } }
+          // 文件名一出现就记住：TD 大参数时只广播"首窗+尾窗"，路径可能滚出窗口，
+          // 若每次都用当前片段重算，工具行上的文件名会闪一下就消失（要等 C: 才回来）。
+          // 这里取「本次解析结果 || 已记住的值」，保证出现后立即显示且不再丢失。
+          const fileName = extractToolFileName(tc.name, { _raw: accumulated }) || tc.fileName || ''
+          this._toolCalls[cid] = { ...(this._toolCalls[cid] ?? {}), [lineAgent]: { ...tc, streamingArgs: accumulated, fileName } }
         } else {
           // 诊断日志：TD 到达但无法写入（未收到对应 TS 行 / speakingAgent 为空）
           console.warn('[TD] 无法写入 streamingArgs', { lineAgent, hasToolCall: lineAgent != null && !!(this._toolCalls[cid] ?? {})[lineAgent], len: accumulated.length, preview: accumulated.slice(0, 60) })
@@ -1990,10 +2018,12 @@ export const useConvStore = defineStore('conv', {
         if (_looksLikeToolCallId(tcName, tcId)) {
           tcName = (_stateName && !_looksLikeToolCallId(_stateName, tcId)) ? _stateName : ''
         }
-        // 参数收齐 → 阶段从 args 切到 exec（工具开始执行），同时清空流式参数
+        // 参数收齐 → 阶段从 args 切到 exec（工具开始执行），同时清空流式参数；
+        // 文件名沿用 args 阶段已解析出的值（C: 行里也能再算一次，双保险）
         if (lineAgent != null && tcName) {
           this._ensureSpeaker(cid, lineAgent)
-          this._toolCalls[cid] = { ...(this._toolCalls[cid] ?? {}), [lineAgent]: { name: tcName, phase: 'exec' } }
+          const _prevFile = (this._toolCalls[cid] ?? {})[lineAgent]?.fileName || ''
+          this._toolCalls[cid] = { ...(this._toolCalls[cid] ?? {}), [lineAgent]: { name: tcName, phase: 'exec', fileName: extractToolFileName(tcName, args) || _prevFile } }
           this._toolPending[cid] = { ...(this._toolPending[cid] ?? {}), [lineAgent]: ((this._toolPending[cid] ?? {})[lineAgent] || 0) + 1 }
           if (!this._toolPendingSince[cid]) this._toolPendingSince[cid] = {}
           if (!this._toolPendingSince[cid][lineAgent]) this._toolPendingSince[cid][lineAgent] = Date.now()

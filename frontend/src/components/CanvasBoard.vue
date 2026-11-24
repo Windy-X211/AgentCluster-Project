@@ -2,7 +2,7 @@
 import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount, onDeactivated } from 'vue'
 import { useCanvasStore, useAgentStore, useConvStore, useSettingsStore, useLayoutStore } from '@/stores'
 import { api } from '@/api'
-import { toolLabel, extractToolFileName, cyclicWindow, stripContinueTag, type ToolCallPhase } from '@/stores/conversation'
+import { toolLabel, extractToolFileName, toolFileNameOf, cyclicWindow, stripContinueTag, type ToolCallPhase } from '@/stores/conversation'
 import { renderMarkdown } from '@/utils/markdown'
 import { getAvatarGradient, getAvatarRgb, getPaletteRgbPool, generateRgb, agentAvatarGradient, hexToRgbString } from '@/utils/avatar'
 import {
@@ -494,7 +494,7 @@ const bubbleMap = computed<Map<number, { chunks: BubbleChunk[]; streaming: boole
           toolArgs: {},
           toolPhase: liveTC.phase,
           toolStreamingArgs: liveTC.streamingArgs,
-          toolFileName: extractToolFileName(liveTC.name, { _raw: liveTC.streamingArgs }),
+          toolFileName: toolFileNameOf({ name: liveTC.name, args: { _raw: liveTC.streamingArgs }, fileName: liveTC.fileName }),
         })
         perStreaming.set(aid, true)
       }
@@ -1411,11 +1411,14 @@ function onBoardClick(e: MouseEvent) {
 }
 
 // 双击画布空白区：折叠智能体列表 + 收窄右侧对话区（再次双击恢复）。
-// 命中节点 / 连线 / 控制柄 / 工具栏 / 菜单 / 气泡等交互元素时不触发。
+// 命中节点 / 连线 / 控制柄 / 工具栏 / 菜单 / 气泡 / 工作区浮窗等交互元素时不触发。
+// 注意：工作区浮窗钉住时会被 Teleport 进 viewport（.canvas-board 内），所以必须在此兜底忽略
+// 所有 .ws-* 浮窗，否则在浮窗上双击会冒泡到这里，被误判成"双击画布空白区"而进入聚焦模式。
+const BOARD_DBLCLICK_IGNORE = '.node, .edge-hit, .edge-handle-hit, .edge-handle, .edge-handle-group, .canvas-toolbar, .ctx-menu, .modal-bg, .conv-float, .node-bubble, .draw-hint, .exec-mode-toast, .selection-pill, .hint, .ws-panel, .ws-trash, .ws-ctx, .ws-edit-float, .ws-console-float, .ws-modal-bg'
 function onBoardDblClick(e: MouseEvent) {
   const target = e.target as Element | null
   if (!target) return
-  if (target.closest('.node, .edge-hit, .edge-handle-hit, .edge-handle, .edge-handle-group, .canvas-toolbar, .ctx-menu, .modal-bg, .conv-float, .node-bubble, .draw-hint, .exec-mode-toast, .selection-pill')) return
+  if (target.closest(BOARD_DBLCLICK_IGNORE)) return
   layout.toggleFocusMode()
 }
 

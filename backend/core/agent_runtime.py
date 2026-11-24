@@ -97,17 +97,20 @@ def _tag_stream_line(line: str, agent_id) -> str:
 
 
 class _TDEmitter:
-    """TD: 参数流式广播的节流 + 尾部窗口截断。
+    """TD: 参数流式广播的节流 + 首尾窗口截断。
 
     大参数（如 file.write 写大文件，content 数十~数百 KB）时，上游每个 chunk
     都携带全量 accumulated——若逐条全量广播是 O(n²)：_esc 整串转义 × 上万次
     delta 同步占用事件循环（/api/health 超时 → 托盘误报后端 FAIL）、事件缓冲
     deque 滞留 GB 级行、前端每次全量替换重渲染。策略：两次广播至少间隔
-    INTERVAL 秒；超过 TAIL_CHARS 只广播尾部窗口（前端语义本就是"实时显示
-    正在接收的最新参数"）。工具执行不受影响：C: 行仍带完整参数。"""
+    INTERVAL 秒；超过 HEAD_CHARS + TAIL_CHARS 时只广播「首窗 + 尾窗」。
+    首窗必须保留：文件类工具的 path 通常紧跟 `{"` 出现在参数最前面，只发尾部
+    会让前端始终解析不到文件名（要等 C: 行才显示）——首窗保证路径一出现就能
+    在工具行里显示出来。工具执行不受影响：C: 行仍带完整参数。"""
 
     INTERVAL = 0.15   # 广播最小间隔（秒）≈ 6.7fps，流式预览足够流畅
-    TAIL_CHARS = 2000 # 超过该长度只发尾部窗口
+    HEAD_CHARS = 400  # 首窗：覆盖 path/file/file_path/root 等开头的关键字段
+    TAIL_CHARS = 1600 # 尾窗：保留"最新接收内容"的实时预览
 
     def __init__(self):
         self._last_t = 0.0
@@ -124,9 +127,11 @@ class _TDEmitter:
         if now - self._last_t < self.INTERVAL:
             return None
         self._last_t = now
-        if len(accumulated) > self.TAIL_CHARS:
-            body = (f"...[参数已接收 {len(accumulated)} 字符，省略前面 "
-                    f"{len(accumulated) - self.TAIL_CHARS} 字符，仅预览尾部]...\n"
+        if len(accumulated) > self.HEAD_CHARS + self.TAIL_CHARS:
+            omitted = len(accumulated) - self.HEAD_CHARS - self.TAIL_CHARS
+            body = (accumulated[:self.HEAD_CHARS]
+                    + (f"\n...[参数已接收 {len(accumulated)} 字符，省略中间 "
+                       f"{omitted} 字符，仅预览首尾]...\n")
                     + accumulated[-self.TAIL_CHARS:])
         else:
             body = accumulated
@@ -801,6 +806,13 @@ def _history_llm_entry(m, mode: str, speaker_names: dict, self_agent_id=None) ->
             if content and not is_self:
                 content = f"[{name}] {content}"
     entry = {"role": _m_role, "content": content}
+    # 思考内容随历史回灌：thinking 模式上游要求把上一轮 assistant 的 reasoning 原样带回，
+    # 落库字段为内部 `reasoning`（兼容旧数据的 `reasoning_content`）；发往上游前由
+    # llm 层按协议映射成对应字段名并剥离内部键。
+    if _m_role == "assistant":
+        _reasoning = m.get("reasoning") or m.get("reasoning_content")
+        if _reasoning and str(_reasoning).strip():
+            entry["reasoning"] = str(_reasoning)
     if m.get("tool_calls"): entry["tool_calls"] = m["tool_calls"]
     if m.get("tool_call_id"): entry["tool_call_id"] = m["tool_call_id"]
     return entry
@@ -2425,6 +2437,8 @@ async def _agent_reply_inner(conversation_id: int, agent: dict, user_input: str,
         # 实时检测：本轮中收集到的非法工具调用（用于流式结束后注入纠错反馈）
         _round_invalid_calls: list[dict] = []
         _upstream_error = False  # 上游返回非 200（如 400）时置位，跳过本轮后续处理
+        _last_err_msg = ""       # 本轮最近一次上游错误的可读文案（落库可见区，避免只剩空泛兜底）
+        _last_err_diag = ""      # 本轮最近一次错误的 payload 诊断摘要
 
         # —— 每轮 LLM 调用前：把**已经发给模型看过一次**的图片 followup 换成占位文本 ——
         # 图片只在获取当轮以多模态形式发送一次；发送前打 `_img_sent` 标记，下一轮开
@@ -2525,12 +2539,16 @@ async def _agent_reply_inner(conversation_id: int, agent: dict, user_input: str,
                     yield f"RN:⚠️ 实时检测：工具 {payload.get('name') or '?'} 参数非法 —— {payload.get('reason', '')[:200]}\n"
                 elif kind == "error":
                     # 上游 HTTP 错误（400 等）→ 记录诊断信息并终止本轮
+                    _err_status = payload.get("status")
                     _err_body = payload.get("detail", "")[:300]
                     _diag = payload.get("payload_diag", "")
-                    _err_msg = f"❌ 上游返回 HTTP {payload.get('status')}：{_err_body[:200]}"
+                    _err_msg = f"❌ 上游返回 HTTP {_err_status}：{_err_body[:200]}"
+                    _last_err_msg = _err_msg
+                    _last_err_diag = _diag
                     yield f"E:{_esc(_err_msg)}\n"
+                    # 诊断摘要直接进可见错误消息（走 RN 会被收进折叠思考区，用户看不到）
                     if _diag:
-                        yield f"RN:【诊断】{_diag[:1500]}\n"
+                        yield f"E:{_esc('【诊断】' + str(_diag)[:1500])}\n"
                     _upstream_error = True
         except ModelRepetitionError as _rep:
             # 流式输出重复循环（模型复读同一/近似段落）→ 中止本轮，注入纠错反馈，进入下一轮
@@ -2581,7 +2599,13 @@ async def _agent_reply_inner(conversation_id: int, agent: dict, user_input: str,
 
         # 上游返回非 200（400 等）→ 同一 payload 重试仍会失败，直接终止循环避免空回复
         if _upstream_error:
-            _err_saved = "".join(assistant_content_parts) or f"❌ 上游 LLM 返回 HTTP 错误（详情见上方诊断），无法完成本轮对话。"
+            # 落库可见区必须带上真实错误原因与诊断：流式 E:/RN 只在内存，刷新后若不入库
+            # 就只剩空泛兜底；诊断同样写入 content，避免被折叠进思考区看不到。
+            _body = "".join(assistant_content_parts).strip()
+            _err_parts = [p for p in (_body, _last_err_msg) if p and p.strip()]
+            if _last_err_diag:
+                _err_parts.append("【诊断】" + str(_last_err_diag)[:1500])
+            _err_saved = "\n\n".join(_err_parts) or "❌ 上游 LLM 返回 HTTP 错误，无法完成本轮对话（未返回具体原因）。"
             conv["messages"].append({
                 "role": "assistant", "content": _err_saved, "ts": datetime.utcnow().isoformat(),
                 "agent_id": agent.get("id"), "error": True,

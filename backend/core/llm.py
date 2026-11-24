@@ -667,6 +667,68 @@ def _public_messages(messages: list) -> list:
     return out
 
 
+def _normalize_reasoning_fields(messages: list, interface: dict) -> None:
+    """把内部落库的 `reasoning` 思考内容映射为上游消息字段，并剥离内部键。
+
+    thinking 模式下，上游（DeepSeek / GLM / 豆包 Ark 等 OpenAI 兼容端点）要求多轮对话
+    把上一轮 assistant 的思考内容原样回传，缺失即 400（"reasoning_content in the
+    thinking mode must be passed back to the API"）。本地落库统一存为 `reasoning`，
+    这里按端点类型转成上游认的字段名，避免内部键被严格网关判为未知字段。
+    """
+    url = (interface or {}).get("url", "") or ""
+    # Ollama 本地兼容端点回传字段为 reasoning；其余 OpenAI 兼容系用 reasoning_content
+    is_ollama = "11434" in url or "localhost" in url or "127.0.0.1" in url
+    field = "reasoning" if is_ollama else "reasoning_content"
+    for m in messages or []:
+        if not isinstance(m, dict) or m.get("role") != "assistant":
+            continue
+        internal = m.pop("reasoning", None)
+        upstream = m.get("reasoning_content")
+        text = upstream if upstream not in (None, "") else internal
+        if text and str(text).strip():
+            m[field] = str(text)
+            if field != "reasoning_content":
+                m.pop("reasoning_content", None)
+        else:
+            m.pop("reasoning_content", None)
+
+
+# 余额 / 额度不足类错误关键词（命中即归一化为可读提示；这类错误换模型/重试通常无效）
+_BILLING_ERR_KEYS = (
+    "insufficient_balance", "insufficient_quota", "insufficient_funds",
+    "quota_exceeded", "payment_required", "balance", "欠费", "余额", "额度不足",
+)
+
+
+def _upstream_error_detail(status: int, body: str) -> str:
+    """把上游非 2xx 响应体归一化为可读错误文案。
+
+    优先解析 OpenAI 风格的 `{"error": {"message": ..., "type": ..., "code": ...}}`；
+    识别 402 / 余额额度不足类业务错误，给出明确的充值/换接口指引，避免前端直接
+    展示一整段原始 JSON。其他错误回退到上游 message，缺失再用原始响应体截断。
+    """
+    body = (body or "").strip()
+    message, etype, code = "", "", ""
+    try:
+        data = json.loads(body)
+        err = data.get("error") if isinstance(data, dict) else None
+        if not isinstance(err, dict):
+            err = data if isinstance(data, dict) else {}
+        message = str(err.get("message") or "").strip()
+        etype = str(err.get("type") or "").strip()
+        code = str(err.get("code") or "").strip()
+    except Exception:
+        message = body[:300]
+    hay = " ".join((etype, code, message)).lower()
+    is_billing = status == 402 or any(k in hay for k in _BILLING_ERR_KEYS)
+    if is_billing:
+        tip = "请为该接口充值，或在设置中更换有额度的接口/密钥"
+        if message:
+            return f"模型接口账户余额/额度不足（HTTP {status}）：{message}。{tip}。"
+        return f"模型接口账户余额/额度不足（HTTP {status}）：{tip}。"
+    return message or body[:300]
+
+
 async def chat(interface: dict, model: str, messages: list, stream: bool = False, tools: list | None = None,
                tool_choice: str = "auto", reasoning_level: str = "off") -> AsyncGenerator:
     """调用 LLM，支持流式/非流式。
@@ -682,7 +744,9 @@ async def chat(interface: dict, model: str, messages: list, stream: bool = False
     """
     url = interface.get("url", "").rstrip("/") + "/chat/completions"
     headers = {"Authorization": f"Bearer {interface.get('api_key','')}", "Content-Type": "application/json"}
-    payload = {"model": model, "messages": _public_messages(messages), "stream": stream}
+    _pub = _public_messages(messages)
+    _normalize_reasoning_fields(_pub, interface)
+    payload = {"model": model, "messages": _pub, "stream": stream}
     # 工具名规范化反向映射（上游合法名 → 内部原名），流式接收 tool_call 时据此还原
     name_decode: dict[str, str] = {}
     # tools / tool_choice 注入策略（兼容性优先）：
@@ -761,7 +825,7 @@ async def chat(interface: dict, model: str, messages: list, stream: bool = False
                     )
                     yield ("error", {
                         "status": resp.status_code,
-                        "detail": _err_body,
+                        "detail": _upstream_error_detail(resp.status_code, _err_body),
                         "payload_diag": _diag_payload(payload, model),
                     })
                     return
@@ -1006,7 +1070,14 @@ async def chat(interface: dict, model: str, messages: list, stream: bool = False
                     break
         else:
             r = await client.post(url, headers=headers, json=payload)
-            r.raise_for_status()
+            if r.status_code != 200:
+                _nb = ""
+                try:
+                    _nb = r.text[:800]
+                except Exception:
+                    pass
+                yield ("error", {"status": r.status_code, "detail": _upstream_error_detail(r.status_code, _nb)})
+                return
             data = r.json()
             _choices = data.get("choices") or []
             if not _choices or not isinstance(_choices[0], dict) or not isinstance(_choices[0].get("message"), dict):
@@ -1138,7 +1209,13 @@ async def chat_with_failover(interface: dict, model: str, messages: list, stream
             except httpx.HTTPStatusError as e:
                 # 非流式路径：raise_for_status() 抛出的 HTTP 错误
                 status = e.response.status_code if e.response is not None else 0
-                last_error = {"status": status, "detail": str(e)[:300]}
+                _nb = ""
+                if e.response is not None:
+                    try:
+                        _nb = e.response.text[:800]
+                    except Exception:
+                        pass
+                last_error = {"status": status, "detail": _upstream_error_detail(status, _nb)}
                 if status == 429 and _429_retries_left and not started:
                     wait = _429_retries_left.pop(0)
                     _logger.warning("模型 %s 限流 (HTTP 429)，%.0f 秒后重试同一模型", try_model, wait)

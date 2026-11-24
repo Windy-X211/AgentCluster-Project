@@ -4,7 +4,7 @@ import { ref, computed, onMounted, onBeforeUnmount, onActivated, onDeactivated, 
 import { useRoute } from 'vue-router'
 import { useConvStore, useAgentStore, useCanvasStore, useModelStore, useSettingsStore, useLayoutStore } from '@/stores'
 import { CANVAS_LIST_MIN, CANVAS_LIST_MAX } from '@/stores/layout'
-import { convDisplayName, convTimeLabel, sortConvsByActivity, buildToolGroups, toolLabel, extractToolFileName, cyclicWindow, stripContinueTag, parseTs } from '@/stores/conversation'
+import { convDisplayName, convTimeLabel, sortConvsByActivity, buildToolGroups, toolLabel, toolFileNameOf, cyclicWindow, stripContinueTag, parseTs } from '@/stores/conversation'
 import { renderChatMarkdown } from '@/utils/markdown'
 import { getAvatarGradient, getAvatarInitial } from '@/utils/avatar'
 import { api } from '@/api'
@@ -1154,6 +1154,11 @@ const modelPosStyle = ref<Record<string, string>>({})
 
 const currentAgent = computed(() => agents.list.find((a: any) => a.id === currentAgentId.value) || null)
 
+/** 下拉框选中的智能体是否正在输出（含工具执行窗口）。
+ *  发送/停止按钮按「选中智能体」切换，而不是会话级 streaming：同一会话里其他
+ *  智能体并行/接力运行时，当前未运行的选中智能体不应显示停止按钮。 */
+const currentAgentRunning = computed(() => convs.agentStreaming(currentAgentId.value))
+
 /** 当前生效接口 id：智能体未指定接口（interface_id=null）→ 跟随设置页的默认接口
  *  （与后端 core/model_interfaces 一致：设置里登记的默认接口，未登记时回退列表第 0 个） */
 const effectiveIfaceId = computed(() => {
@@ -1972,25 +1977,6 @@ const toolDetailOpen = ref(new Map<number, string>())
  *  → 只渲染一条工具行（智能体输出正文时界面更整洁） */
 const msgToolsMap = computed(() => buildToolGroups(visibleMsgs.value))
 
-/** 当前发言者已有"执行中"的 tool_call 消息（本轮，最近一条用户消息之后）→
- *  不再往无工具的空 assistant 注入虚拟 running pill，避免同一件事显示两遍 */
-const hasLiveToolMsg = computed(() => {
-  const msgs = visibleMsgs.value
-  const sp = convs.speakingAgent
-  if (sp == null) return false
-  let start = 0
-  for (let i = msgs.length - 1; i >= 0; i--) {
-    if ((msgs[i] as any)?.role === 'user') { start = i + 1; break }
-  }
-  for (let i = start; i < msgs.length; i++) {
-    const x = msgs[i] as any
-    if (x?.role !== 'tool_call' || x.agent_id !== sp) continue
-    const done = msgs.some((r: any) => r.role === 'tool_result' && r.tool_call_id === x.tool_call_id)
-    if (!done) return true
-  }
-  return false
-})
-
 const speakingTool = computed(() => convs.speakingToolCall)
 
 /** 本轮（最近一条用户消息之后）的最后一条 assistant 索引；没有则 -1 */
@@ -2013,20 +1999,26 @@ function toolsOfAssistant(assistantIdx: number): any[] {
   // 虚拟 running pill 只注入「本轮最后一条 assistant」：
   // 否则 TS:（参数流式中、C: 尚未到达）阶段 speakingTool 已设置而消息里还没有任何
   // tool_call，同 agent 的每条历史 assistant 都会被注入同一个 pill → 一次性冒出
-  // N 条重复的工具行
-  if (convs.streaming && speakingTool.value && speakingAgentSameAs(assistantIdx)
-      && assistantIdx === lastAssistantIdx.value && !hasLiveToolMsg.value) {
+  // N 条重复的工具行。
+  // 仅 phase==='args' 时注入：C: 到达后阶段切到 exec，真实 tool_call 行已在消息里，
+  // 再注入就会把同一件事显示两遍。反过来，不能因为"已有别的工具行"就不注入——
+  // 连续/并行调多个工具时，新工具的参数流式（及其文件名）必须立刻可见。
+  if (convs.streaming && speakingTool.value && speakingTool.value.phase === 'args'
+      && speakingAgentSameAs(assistantIdx) && assistantIdx === lastAssistantIdx.value) {
     const hasVirtual = archived.some((x: any) => x.role === 'tool_call' && x._running)
     if (!hasVirtual) {
-      const lastCall = [...archived].reverse().find((x: any) => x.role === 'tool_call')
-      if (!lastCall) {
-        // 虚拟 pill 的 args 实时反映 streamingArgs：流式参数增长时直接显示出来，
-        // 不再只显示"参数流式中…"文字提示。streamingArgs 为空时 args={} 走提示兜底。
-        const sa = speakingTool.value?.streamingArgs || ''
-        let vArgs: any = {}
-        if (sa) { try { vArgs = JSON.parse(sa) } catch { vArgs = { _raw: sa } } }
-        return [{ role: 'tool_call', name: speakingTool.value.name, tool_call_id: '_virtual_running', args: vArgs, _running: speakingTool.value.phase || 'args' }, ...archived]
+      // 虚拟 pill 的 args 实时反映 streamingArgs：流式参数增长时直接显示出来，
+      // 不再只显示"参数流式中…"文字提示。streamingArgs 为空时 args={} 走提示兜底。
+      const sa = speakingTool.value.streamingArgs || ''
+      let vArgs: any = {}
+      if (sa) { try { vArgs = JSON.parse(sa) } catch { vArgs = { _raw: sa } } }
+      // fileName 由 store 在 TD 阶段解析并记住 → 文件名一出现就挂在工具行上，且不再丢失
+      const vPill = {
+        role: 'tool_call', name: speakingTool.value.name, tool_call_id: '_virtual_running',
+        args: vArgs, fileName: speakingTool.value.fileName || '', _running: 'args',
       }
+      // 追加在已有工具之后（同一批调用的时间顺序），折叠摘要取 running 项即最新这次
+      return [...archived, vPill]
     }
   }
   return archived
@@ -2605,14 +2597,16 @@ const latestToolInfoMap = computed(() => {
     const tools = toolsOfAssistant(i)
     const calls = tools.filter((t: any) => t.role === 'tool_call')
     if (calls.length === 0) continue
-    // 正在执行的优先；否则取最后一个（最新完成的）
+    // 正在参数流式（虚拟 pill）的这次最优先——它才是当前动作；其次正在执行的；
+    // 都没有则取最后一个（最新完成的）
+    const streamingIdx = calls.findIndex((t: any) => t._running)
     const runningIdx = calls.findIndex((t: any) => toolIsRunning(t))
-    const pickedIdx = runningIdx >= 0 ? runningIdx : calls.length - 1
+    const pickedIdx = streamingIdx >= 0 ? streamingIdx : (runningIdx >= 0 ? runningIdx : calls.length - 1)
     const picked = calls[pickedIdx]
-    const fileName = extractToolFileName(picked.name, picked.args || {})
+    const fileName = toolFileNameOf(picked)
     map.set(i, {
       name: toolLabel(picked.name, picked.args || {}),
-      running: runningIdx >= 0,
+      running: streamingIdx >= 0 || runningIdx >= 0,
       total: calls.length,
       index: pickedIdx,
       fileName,
@@ -3387,6 +3381,7 @@ const stopDefaultAgentFallback = watch(
 // 消息数 / 智能体 / 会话 / 流式结束都会触发节流刷新
 const ctxInfo = ref<any>(null)
 let _ctxTimer: ReturnType<typeof setTimeout> | null = null
+let _ctxReqSeq = 0  // 请求序号：切换会话/智能体后丢弃过期响应，避免旧视角的 token 值覆盖指示器
 function scheduleCtxRefresh() {
   if (_ctxTimer) clearTimeout(_ctxTimer)
   _ctxTimer = setTimeout(() => { void refreshCtx() }, 300)
@@ -3395,7 +3390,15 @@ async function refreshCtx() {
   const cid = convs.current
   const aid = currentAgentId.value
   if (cid == null || aid == null) { ctxInfo.value = null; return }
-  try { ctxInfo.value = await api.convs.context(cid, aid) } catch { ctxInfo.value = null }
+  const seq = ++_ctxReqSeq
+  try {
+    const res = await api.convs.context(cid, aid)
+    // 响应返回前若已切走会话/智能体（或又发起了更新的请求），本次结果作废，不覆盖当前指示器
+    if (seq !== _ctxReqSeq || convs.current !== cid || currentAgentId.value !== aid) return
+    ctxInfo.value = res
+  } catch {
+    if (seq === _ctxReqSeq && convs.current === cid && currentAgentId.value === aid) ctxInfo.value = null
+  }
 }
 /** token 数格式化：不足 1k 显示原值；超出用 k/m/b 单位保留两位小数 */
 function fmtCtxTokens(n: number): string {
@@ -3550,6 +3553,11 @@ watch(() => currentAgentId.value, (id) => {
   if (id == null) return
   const cid = convs.current
   if (cid != null) void convs.refreshConv(cid)
+  scheduleCtxRefresh()
+})
+// 会话 / 选中智能体切换：先清掉上一个视角的上下文指示，避免过渡期闪现错值，再按新视角重估
+watch(() => [convs.current, currentAgentId.value] as const, () => {
+  ctxInfo.value = null
   scheduleCtxRefresh()
 })
 // 消息数变化（流式追加 / 压缩落库 / 删除）→ 重新估算上下文
@@ -4781,7 +4789,7 @@ onBeforeUnmount(() => {
                                 <template v-if="latestToolInfo(ch.idx)?.total && (latestToolInfo(ch.idx)?.total ?? 0) > 1">
                                   {{ toolIndex + 1 }}. 
                                 </template>
-                                {{ toolLabel(t.name, t.args) }}<template v-if="extractToolFileName(t.name, t.args)"> <span class="tr-filename-mini">（{{ formatFilePath(extractToolFileName(t.name, t.args), 'detail') }}）</span></template>
+                                {{ toolLabel(t.name, t.args) }}<template v-if="toolFileNameOf(t)"> <span class="tr-filename-mini">（{{ formatFilePath(toolFileNameOf(t), 'detail') }}）</span></template>
                               </span>
                               <span class="tr-toggle">{{ toolDetailIsOpen(ch.idx, t.tool_call_id) ? '▾' : '▸' }}</span>
                             </div>
@@ -5159,7 +5167,7 @@ onBeforeUnmount(() => {
               </svg>
             </span>
           </button>
-          <button v-if="!convs.streaming" class="btn send" @click="send" aria-label="发送消息">发送</button>
+          <button v-if="!currentAgentRunning" class="btn send" @click="send" aria-label="发送消息">发送</button>
           <button v-else class="btn send stop-btn" @click="sendStop" aria-label="停止输出">
             <span class="stop-icon" aria-hidden="true"></span>
           </button>

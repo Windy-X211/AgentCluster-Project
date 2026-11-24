@@ -2,8 +2,10 @@
   <!-- 钉住时嵌入画布视口 DOM（随 transform 自动跟随平移/缩放）；未钉住时浮动（body 下 fixed） -->
   <Teleport :to="teleportTarget">
     <!-- 工作区面板（可拖动） -->
+    <!-- dblclick.stop：钉住时本面板被 Teleport 进画布 viewport，双击不能冒到 .canvas-board
+         （否则会被当成"双击画布空白区"触发聚焦模式，导致画布区域扩大） -->
     <div class="ws-panel glass" :style="panelStyle" :class="{ embedded: pinned }" ref="panelEl"
-         @contextmenu.stop.prevent @mousedown.stop @wheel.stop>
+         @contextmenu.stop.prevent @mousedown.stop @wheel.stop @dblclick.stop>
       <div class="ws-head" @mousedown="startDrag" @wheel.stop.prevent="onHeadWheel">
         <span class="ws-ico"><AppIcon name="folder" /></span>
         <div class="ws-titles">
@@ -75,7 +77,7 @@
 
     <!-- 回收站：按项目树层级绘制被删文件卡片 -->
     <div v-if="trashOpen" class="ws-trash glass" :class="{ embedded: pinned }" :style="trashStyle"
-         @contextmenu.stop.prevent @mousedown.stop @wheel.stop>
+         @contextmenu.stop.prevent @mousedown.stop @wheel.stop @dblclick.stop>
       <div class="wt-head" @mousedown="startTrashDrag">
         <span class="wt-ico"><AppIcon name="trash-2" /></span>
         <span class="wt-title">回收站 · {{ trashItems.length }}</span>
@@ -116,7 +118,7 @@
   <Teleport to="body">
     <div v-if="ctxMenu" ref="ctxEl" class="ws-ctx glass"
          :style="{ left: ctxPos.x + 'px', top: ctxPos.y + 'px' }"
-         @click.stop @contextmenu.stop.prevent @mousedown.stop>
+         @click.stop @contextmenu.stop.prevent @mousedown.stop @dblclick.stop>
       <template v-if="ctxMenu.row">
         <div class="ws-ctx-title">{{ ctxMenu.row.is_dir ? '📁' : '📄' }} {{ ctxMenu.row.name }}</div>
         <template v-if="!ctxMenu.row.is_dir">
@@ -148,7 +150,7 @@
   <!-- 文件编辑器浮窗（可拖动，不遮挡其他操作） -->
   <Teleport to="body">
     <div v-if="editor" class="ws-edit-float glass" :style="editFloatStyle"
-         @contextmenu.stop.prevent @mousedown.stop @wheel.stop>
+         @contextmenu.stop.prevent @mousedown.stop @wheel.stop @dblclick.stop>
       <div class="ws-edit-float-head" @mousedown="startEditDrag">
         <span class="ws-modal-title"><AppIcon name="file-text" /> {{ editor.name }}</span>
         <span class="ws-modal-meta">{{ formatSize(editor.size) }} · {{ editor.ext || 'txt' }}</span>
@@ -168,7 +170,7 @@
   <!-- Python 控制台浮窗（可拖动：运行 / 停止 / 输入 / 实时输出） -->
   <Teleport to="body">
     <div v-if="pyConsole" class="ws-console-float glass" :style="consoleFloatStyle"
-         @contextmenu.stop.prevent @mousedown.stop @wheel.stop>
+         @contextmenu.stop.prevent @mousedown.stop @wheel.stop @dblclick.stop>
       <div class="ws-console-head" @mousedown="startConsoleDrag">
         <span class="ws-modal-title">🐍 {{ pyConsole.name }}</span>
         <span class="ws-modal-meta" :class="pyConsole.exitCode && pyConsole.exitCode !== 0 ? 'warn' : 'ok'">
