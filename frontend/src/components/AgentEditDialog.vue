@@ -94,7 +94,19 @@ function onColorChanged(hex: string) {
 }
 
 // 联动: 选中 interface_id 后，模型下拉自动填充该接口的 models
-const currentInterface = computed(() => models.list.find((m: any) => m.id === form.value.interface_id))
+// interface_id=null（「默认」）= 跟随设置页的默认接口，这里同样按默认接口解析
+const effectiveInterface = computed(() => {
+  const id = form.value.interface_id
+  if (id != null) return models.list.find((m: any) => m.id === id)
+  const def = settings.defaultInterfaceId(models.list)
+  return models.list.find((m: any) => m.id === def)
+})
+const currentInterface = computed(() => effectiveInterface.value)
+/** 「默认」选项实际指向的接口名（设置页「设为默认」那个；未设置则列表第 0 个） */
+const defaultIfaceName = computed(() => {
+  const def = settings.defaultInterfaceId(models.list)
+  return models.list.find((m: any) => m.id === def)?.name || ''
+})
 const modelOptions = computed(() => {
   const mi = currentInterface.value
   if (!mi?.models?.length) return []
@@ -105,7 +117,7 @@ const modelOptions = computed(() => {
 function onInterfaceChange(id: number | null) {
   form.value.interface_id = id
   // 自动应用该接口的 default_model（仅当智能体没自己指定 model 或当前 model 不在新接口 models 里时）
-  const mi = models.list.find((m: any) => m.id === id)
+  const mi = id == null ? effectiveInterface.value : models.list.find((m: any) => m.id === id)
   if (mi?.default_model && (!form.value.model || !mi.models?.includes(form.value.model))) {
     form.value.model = mi.default_model
   }
@@ -351,12 +363,13 @@ async function remove() {
         <label>描述<input class="input" v-model="form.description" /></label>
         <label>模型接口
           <select class="input" v-model="form.interface_id" @change="onInterfaceChange(form.interface_id)">
-            <option :value="null">默认</option>
+            <option :value="null">默认{{ defaultIfaceName ? `（${defaultIfaceName}）` : '' }}</option>
             <option v-for="m in models.list" :key="m.id" :value="m.id">{{ m.name }}  ·  {{ m.default_model }}</option>
           </select>
         </label>
         <label>模型
           <select v-if="modelOptions.length" class="input" v-model="form.model">
+            <option value="">跟随接口默认{{ currentInterface?.default_model ? `（${currentInterface.default_model}）` : '' }}</option>
             <option v-for="o in modelOptions" :key="o" :value="o">{{ o }}</option>
           </select>
           <input v-else class="input" v-model="form.model" :placeholder="currentInterface?.default_model || '留空则用接口默认'" />
@@ -373,7 +386,7 @@ async function remove() {
           <input class="input" type="number" min="1" step="1"
                  :value="form.max_tool_rounds ?? ''"
                  @input="form.max_tool_rounds = ($event.target as HTMLInputElement).value === '' ? null : Number(($event.target as HTMLInputElement).value)"
-                 :placeholder="'默认 ' + (settings.data.max_tool_rounds || 50) + '（跟随全局）'" />
+                 :placeholder="'默认 ' + (settings.data.max_tool_rounds || 500) + '（跟随全局）'" />
         </label>
         <label>感知范围
           <select class="input" v-model="form.perception_scope">

@@ -6,7 +6,7 @@
   - 独立对话模式：优先用全局 settings.default_workdir；都没有则退回进程 CWD。
   - 绝对路径原样使用（无论哪种模式）。
 """
-import os, subprocess, shutil, re, signal, socket, time, threading
+import os, subprocess, shutil, re, signal, socket, time, threading, fnmatch
 import base64
 import locale
 from datetime import datetime
@@ -1388,6 +1388,11 @@ def cmd_file_structure(root: str = ".", depth: int = 3, max_items: int = 200) ->
         out = []; total = 0
         for cur, dirs, files in os.walk(root_p):
             if total >= max_items: break
+            # 剪枝隐藏 / 临时目录与缓存/依赖目录，避免浏览器配置等大目录占满条目预算
+            dirs[:] = [
+                d for d in dirs
+                if d not in _SEARCH_SKIP_DIR_NAMES and not d.startswith((".", "_"))
+            ]
             rel = Path(cur).relative_to(root_p)
             level = 0 if str(rel) == "." else len(rel.parts)
             if level >= depth: dirs.clear(); continue
@@ -1412,6 +1417,63 @@ def _is_binary_file(path: Path, max_check: int = 8192) -> bool:
         return True  # 读不出来的当二进制跳过
 
 
+# —— 搜索遍历剪枝：跳过隐藏目录、临时目录与依赖/缓存产物 ——
+# 工作区里常混入浏览器配置目录（.edge-shot*）、node_modules、__pycache__、临时素材目录等
+# 超大目录；内容搜索全量读盘会被拖到分钟级甚至卡死（实测 2.6w 文件全量扫描）。
+_SEARCH_SKIP_DIR_NAMES = {
+    ".git", ".svn", ".hg", ".github", ".vscode", ".idea",
+    "__pycache__", "node_modules", "venv", ".venv",
+    "dist", "build", ".mypy_cache", ".pytest_cache", ".edge-tmp",
+}
+# 内容检索时按路径跳过的资源目录：模型 / 音频 / 图片 / 字体等素材文件不参与正文匹配
+# （文件名定位仍可命中；代码 / 文档 / 脚本才是内容搜索的目标）
+_ASSET_DIR_NAMES = {
+    "assets", "asset", "vendor", "fonts", "font", "models", "model",
+    "live2d_models", "any-audio", "audio", "media", "images", "image",
+    "img", "textures", "texture", "videos", "video", "music", "sounds",
+}
+# 单次扫描的文件数预算：超过即截断（结果带 truncated 标记），保证耗时有界
+_SEARCH_FILE_BUDGET = 3000
+# 内容检索单文件体积上限（字节）：超大 motion/字体/minified 文件不再逐行读盘
+_SEARCH_CONTENT_FILE_MAX = 262144
+
+
+def _is_asset_path(p: Path, root: Path) -> bool:
+    """路径任一级目录命中资源目录名 → 视为素材路径，内容检索时跳过。"""
+    try:
+        parts = p.relative_to(root).parts
+    except ValueError:
+        return False
+    return any(part.lower() in _ASSET_DIR_NAMES for part in parts)
+
+
+def _walk_search_files(root: Path, with_dirs: bool = False, prune_assets: bool = False):
+    """os.walk 版路径遍历：剪枝隐藏 / 临时 / 缓存目录，按文件数预算封顶。
+
+    with_dirs=True 时同时产出子目录（供文件名查找匹配目录名）；
+    prune_assets=True 时连资源目录（模型 / 音频 / 图片 / 字体等）一并剪枝，
+    供内容检索使用，避免素材文件占满扫描预算。
+    目录名以 "." 或 "_" 开头视为隐藏 / 临时目录（本项目临时脚本目录约定），一并剪枝。
+    """
+    scanned = 0
+    for cur, dirs, files in os.walk(root):
+        # 原地剪枝：不进入被跳过的子目录
+        dirs[:] = [
+            d for d in dirs
+            if d not in _SEARCH_SKIP_DIR_NAMES
+            and not d.startswith((".", "_"))
+            and not (prune_assets and d.lower() in _ASSET_DIR_NAMES)
+        ]
+        if with_dirs:
+            for d in dirs:
+                yield Path(cur) / d
+        for f in files:
+            if scanned >= _SEARCH_FILE_BUDGET:
+                return
+            yield Path(cur) / f
+            scanned += 1
+
+
 # 新增文件内容搜索命令（对齐 Trae Work 搜索工具：行号 / 上下文 / 封顶 / 跳过二进制与大文件）
 def cmd_file_search(pattern: str,
                     path: str = ".",
@@ -1422,7 +1484,7 @@ def cmd_file_search(pattern: str,
                     max_matches: int = 50,
                     max_files: int = 20,
                     whole_word: bool = False,
-                    max_file_size: int = 1048576) -> dict:
+                    max_file_size: int = _SEARCH_CONTENT_FILE_MAX) -> dict:
     """在指定目录递归搜索文件内容（正则/关键字），返回命中文件路径 + 行号 + 命中行文本。
 
     改进点（对齐 Trae Work 搜索工具）：
@@ -1449,12 +1511,17 @@ def cmd_file_search(pattern: str,
         files_skipped = 0
         truncated = False
         ctx = max(0, int(context))
-        # path 直接指向单个文件时，只搜这一个文件（rglob 在文件上会返回空结果）
+        # path 直接指向单个文件时，只搜这一个文件；否则走剪枝遍历（隐藏/临时/缓存/素材目录）
         single_file = root.is_file()
-        candidates = [root] if single_file else root.rglob(glob)
+        candidates = [root] if single_file else _walk_search_files(root, prune_assets=True)
 
         for p in candidates:
             if not p.is_file():
+                continue
+            if not single_file and _is_asset_path(p, root):
+                files_skipped += 1
+                continue
+            if glob != "**/*" and not fnmatch.fnmatch(str(p.relative_to(root)), glob):
                 continue
             try:
                 if p.stat().st_size > max_file_size:
@@ -1520,13 +1587,12 @@ def cmd_file_find(pattern: str,
     适合按文件名定位（而非内容），先 find 拿路径再 read / search。
     """
     try:
-        import fnmatch
         root = _resolve(path)
         glob_pat = pattern if any(ch in pattern for ch in "*?[") else f"*{pattern}*"
         results: list[str] = []
-        # path 直接指向文件/目录本身时也要参与匹配（rglob 不会返回 root 自身）
+        # path 直接指向文件/目录本身时也要参与匹配；否则走剪枝遍历（含子目录）
         single = root.is_file()
-        iterable = [root] if single else root.rglob("*")
+        iterable = [root] if single else _walk_search_files(root, with_dirs=True)
         for p in iterable:
             if p == root and not single:
                 continue
@@ -1561,7 +1627,7 @@ def cmd_workspace_search(query: str,
                          glob: str = "**/*",
                          max_files: int = 10,
                          max_matches_per_file: int = 3,
-                         max_file_size: int = 1048576,
+                         max_file_size: int = _SEARCH_CONTENT_FILE_MAX,
                          i: bool = True) -> dict:
     """工作区关键词检索（对齐 Trae Work 的 #Workspace）。
 
@@ -1582,8 +1648,13 @@ def cmd_workspace_search(query: str,
         scored: list[tuple[int, str, list[dict]]] = []
         files_searched = 0
         files_skipped = 0
-        for p in root.rglob(glob):
+        for p in _walk_search_files(root, prune_assets=True):
             if not p.is_file():
+                continue
+            if _is_asset_path(p, root):
+                files_skipped += 1
+                continue
+            if glob != "**/*" and not fnmatch.fnmatch(str(p.relative_to(root)), glob):
                 continue
             try:
                 if p.stat().st_size > max_file_size:

@@ -1154,15 +1154,16 @@ const modelPosStyle = ref<Record<string, string>>({})
 
 const currentAgent = computed(() => agents.list.find((a: any) => a.id === currentAgentId.value) || null)
 
-/** 当前生效接口 id：智能体未指定接口（interface_id=null）→ 跟随后端回退规则取列表第 0 个（默认接口） */
+/** 当前生效接口 id：智能体未指定接口（interface_id=null）→ 跟随设置页的默认接口
+ *  （与后端 core/model_interfaces 一致：设置里登记的默认接口，未登记时回退列表第 0 个） */
 const effectiveIfaceId = computed(() => {
   const a = currentAgent.value
   if (!a) return null
   if (a.interface_id != null) return a.interface_id
-  return models.list[0]?.id ?? null
+  return settings.defaultInterfaceId(models.list)
 })
-/** 是否为默认接口（列表第 0 个；所有 interface_id=null 的智能体实际使用它） */
-function isDefaultIface(id: number) { return models.list[0]?.id === id }
+/** 是否为默认接口（所有 interface_id=null 的智能体实际使用它） */
+function isDefaultIface(id: number) { return settings.defaultInterfaceId(models.list) === id }
 
 /** 当前选中智能体的模型标签：接口名 · 具体模型名（未指定接口时按默认接口解析） */
 function currentModelLabel(): string {
@@ -1445,6 +1446,207 @@ function isGroupRunning(g: ConvGroup): boolean {
   return g.convs.some(c => isConvRunning(c.id))
 }
 
+// ==================== 工作流状态卡片（plan / spec / goal） ====================
+// 状态源：后端 GET /api/workflows/status（AppData/workflows/{conv}_{agent}.json）。
+// 展示位置：chat-scroll-wrap 内、chat-box 之下 → 悬浮在对话区底部，与 composer 分开；
+// 折叠后缩为靠左的小标志。默认自动执行，不显示任何确认按钮；
+// 只有 plan 进入 AWAIT_CONFIRM（智能体明确请求确认）时才出现确认区与按钮。
+const WF_STAGE_LABELS: Record<string, Record<string, string>> = {
+  plan: { PLANNING: '制定计划', AWAIT_CONFIRM: '等待确认', EXECUTING: '执行中', DONE: '已完成' },
+  spec: { DRAFTING: '起草规格', LOCKED: '规格已锁定', EXECUTING: '执行中', DONE: '已完成' },
+  goal: { SETTING: '设定目标', RUNNING: '迭代推进', DONE: '已达成' },
+}
+const WF_MODE_META: Record<string, { name: string; letter: string; rgb: string }> = {
+  plan: { name: 'Plan 计划', letter: 'P', rgb: '37, 99, 235' },
+  spec: { name: 'Spec 规格', letter: 'S', rgb: '124, 58, 237' },
+  goal: { name: 'Goal 目标', letter: 'G', rgb: '13, 148, 136' },
+}
+const wfState = ref<any>(null)
+const wfCollapsed = ref(localStorage.getItem('wfDockCollapsed') === '1')
+const wfDockEl = ref<HTMLElement | null>(null)
+const wfDockH = ref(0)
+let wfTimer: number | undefined
+let wfRo: ResizeObserver | null = null
+
+const wfMode = computed(() => (wfState.value?.mode || '') as string)
+const wfMeta = computed(() => WF_MODE_META[wfMode.value] || { name: '', letter: '', rgb: '37, 99, 235' })
+const wfStageText = computed(() => WF_STAGE_LABELS[wfMode.value]?.[wfState.value?.stage] || wfState.value?.stage || '')
+const wfIsDone = computed(() => wfState.value?.stage === 'DONE')
+/** 只有 plan 的 AWAIT_CONFIRM 是真正的"等人确认"闸门；其余阶段一律自动执行 */
+const wfNeedConfirm = computed(() => wfMode.value === 'plan' && wfState.value?.stage === 'AWAIT_CONFIRM')
+
+/** plan：按 done_tasks 标记，执行中把第一个未完成项标为"进行中" */
+type WfTaskRow = { text: string; state: string }
+const wfPlanTasks = computed<WfTaskRow[]>(() => {
+  const s = wfState.value
+  if (!s || s.mode !== 'plan') return []
+  const done = new Set<string>((s.done_tasks || []).map((x: any) => String(x)))
+  let doingTaken = false
+  return (s.tasks || []).map((t: any) => {
+    const text = String(t)
+    if (done.has(text)) return { text, state: 'done' }
+    if (!doingTaken && s.stage === 'EXECUTING') { doingTaken = true; return { text, state: 'doing' } }
+    return { text, state: 'todo' }
+  })
+})
+
+/** tasks.md → 任务文本列表（支持 "- [ ] xxx" / "1. xxx" 等常见写法） */
+function parseWfTaskLines(md: string): string[] {
+  return (md || '').split(/\r?\n/)
+    .map(l => l.trim())
+    .filter(l => /^([-*+]|\d+[.)])\s+/.test(l))
+    .map(l => l.replace(/^([-*+]|\d+[.)])\s+/, '').replace(/^\[[ xX]\]\s*/, '').trim())
+    .filter(Boolean)
+    .slice(0, 8)
+}
+const wfSpecTasks = computed<WfTaskRow[]>(() => {
+  const s = wfState.value
+  if (!s || s.mode !== 'spec') return []
+  const ts = (s.task_status || {}) as Record<string, string>
+  return parseWfTaskLines(s.tasks_md).map((text: string) => {
+    const st = ts[text]
+    return { text, state: st === 'done' ? 'done' : st === 'in_progress' ? 'doing' : st === 'blocked' ? 'blocked' : 'todo' }
+  })
+})
+/** 规格正文摘要（去掉 markdown 记号，供卡片一行内展示） */
+const wfSpecBrief = computed(() => {
+  const md = (wfState.value?.spec_md || '') as string
+  return md.replace(/[#*`>_|-]/g, ' ').replace(/\s+/g, ' ').trim()
+})
+const wfChecklist = computed(() => {
+  const s = wfState.value
+  if (!s || s.mode !== 'spec') return [] as Array<{ text: string; pass: boolean }>
+  const cp = (s.checklist_passed || {}) as Record<string, boolean>
+  return (s.checklist || []).map((c: any) => ({ text: String(c), pass: !!cp[String(c)] }))
+})
+const wfCriteria = computed(() => {
+  const s = wfState.value
+  if (!s || s.mode !== 'goal') return [] as string[]
+  return (s.success_criteria || []).map((c: any) => String(c))
+})
+
+/** 进度：plan=任务完成比 / spec=验收通过比 / goal=达成分对比阈值 */
+const wfProgress = computed(() => {
+  const s = wfState.value
+  const empty = { pct: 0, main: '', done: 0, total: 0 }
+  if (!s) return empty
+  if (s.mode === 'plan') {
+    const total = (s.tasks || []).length
+    const done = (s.done_tasks || []).length
+    return { pct: total ? Math.round(done / total * 100) : 0, main: `${done}/${total} 任务`, done, total }
+  }
+  if (s.mode === 'spec') {
+    const total = (s.checklist || []).length
+    const done = Object.values((s.checklist_passed || {}) as Record<string, boolean>).filter(Boolean).length
+    return { pct: total ? Math.round(done / total * 100) : 0, main: `${done}/${total} 验收`, done, total }
+  }
+  const thr = Number(s.threshold ?? 0.8) || 0.8
+  const score = Number(s.last_score ?? 0)
+  return { pct: Math.min(100, Math.round(score / thr * 100)), main: `${score.toFixed(2)} / ${thr.toFixed(2)}`, done: 0, total: 0 }
+})
+
+const wfNowText = computed(() => {
+  const s = wfState.value
+  if (!s) return ''
+  if (wfNeedConfirm.value) return '已暂停，等待你的确认'
+  if (s.stage === 'DONE') return s.mode === 'goal' ? '目标已达成，工作流结束' : '全部完成，工作流结束'
+  if (s.mode === 'plan') {
+    const next = wfPlanTasks.value.find((t: WfTaskRow) => t.state !== 'done')
+    return next ? `正在执行：${next.text}` : '全部任务已完成'
+  }
+  if (s.mode === 'spec') {
+    if (s.stage === 'DRAFTING') return '规格起草中，等待锁定后执行'
+    const t = wfSpecTasks.value.find((x: WfTaskRow) => x.state !== 'done')
+    return t ? `正在执行：${t.text}` : '任务已完成，进入验收'
+  }
+  if (s.stage === 'SETTING') return '目标设定中'
+  return s.last_gaps ? `本轮缺口：${s.last_gaps}` : '迭代推进中'
+})
+
+const wfConfirmQ = computed(() => {
+  const s = wfState.value
+  if (!s) return ''
+  const n = (s.tasks || []).length
+  return `计划已生成（共 ${n} 项任务），确认后开始执行；需要改动就在输入框补充意见。`
+})
+
+const wfMiniTitle = computed(() => {
+  const s = wfState.value
+  if (!s) return ''
+  return `${wfMeta.value.name} · ${wfNeedConfirm.value ? '已暂停，等待确认' : wfStageText.value} · ${wfProgress.value.main}`
+})
+
+function toggleWfCollapsed() {
+  wfCollapsed.value = !wfCollapsed.value
+  localStorage.setItem('wfDockCollapsed', wfCollapsed.value ? '1' : '0')
+}
+
+function wfAgentMode(): string {
+  const m = (currentAgent.value as any)?.workflow_mode || 'none'
+  return WF_MODE_META[m] ? m : 'none'
+}
+
+async function refreshWorkflow() {
+  const cid = (conv.value as any)?.id
+  const aid = currentAgentId.value
+  const mode = wfAgentMode()
+  if (!cid || !aid || mode === 'none') { wfState.value = null; return }
+  try {
+    const r = await fetch(`${API_BASE}/api/workflows/status?conversation_id=${cid}&agent_id=${aid}&mode=${mode}`)
+    if (!r.ok) return
+    const d = await r.json()
+    // 切会话/切智能体期间返回的旧结果直接丢弃
+    if ((conv.value as any)?.id !== cid || currentAgentId.value !== aid) return
+    wfState.value = d && d.active ? d : null
+  } catch { /* 后端不可用时不显示卡片 */ }
+}
+function queueWfRefresh(delay = 700) {
+  if (wfTimer) window.clearTimeout(wfTimer)
+  wfTimer = window.setTimeout(() => { void refreshWorkflow() }, delay)
+}
+
+// 会话/智能体/消息条数变化（工具调用与结果都表现为新消息）→ 拉一次状态
+watch(() => [(conv.value as any)?.id, currentAgentId.value, (conv.value as any)?.messages?.length],
+  () => queueWfRefresh(), { immediate: true })
+// 本轮收尾后再补一次，接住最后一批工具写入
+watch(() => convs.streaming, (v: boolean) => { if (!v) queueWfRefresh(400) })
+// 卡片出现/折叠改变对话区高度：原本贴底就继续贴底，避免最新消息被挡住
+watch([wfState, wfCollapsed], () => {
+  if (stickBottom.value) void nextTick(() => scrollToBottom())
+})
+// 卡片高度 → 让"回到底部"按钮浮到卡片上方
+watch(wfDockEl, (el) => {
+  wfRo?.disconnect(); wfRo = null
+  if (el) {
+    wfDockH.value = el.offsetHeight
+    wfRo = new ResizeObserver(() => { wfDockH.value = el.offsetHeight })
+    wfRo.observe(el)
+  } else {
+    wfDockH.value = 0
+  }
+})
+onBeforeUnmount(() => { wfRo?.disconnect(); if (wfTimer) window.clearTimeout(wfTimer) })
+
+/** 确认区主按钮：等同用户发一句确认，触发后端 stage_gate 进入 EXECUTING */
+async function wfConfirmYes() {
+  const aid = currentAgentId.value ?? agents.list[0]?.id
+  if (!aid || convs.streaming) return
+  stickBottom.value = true
+  await convs.send(aid, '确认，按当前方案继续。')
+  queueWfRefresh(1200)
+}
+/** 确认区次按钮：把输入框预填成修改语气并聚焦，由用户自己补完再发 */
+function wfConfirmAdjust() {
+  if (!input.value.trim()) input.value = '先别开始，计划需要调整：'
+  void nextTick(() => {
+    const el = taRef.value
+    if (!el) return
+    el.focus()
+    const n = el.value.length
+    el.setSelectionRange(n, n)
+  })
+}
+
 // —— 对话记录分组（按集群=画布 / 按工作区=会话级 workdir）——
 interface ConvGroup {
   key: string              // 'c{id}' | 'w{workdir}' | '__none__'
@@ -1710,6 +1912,54 @@ const renderItems = computed(() => {
   }
   return out
 })
+
+/**
+ * 展示层归约：把同一轮、同一智能体、同侧相邻的"纯正文"助手片段合并到一个气泡。
+ * 背景：流式期间工具调用会把同一段正文切到多条内存 assistant；被闭合的旧片段
+ * 往往只攒到半截（如目录树首行）就单独渲染成残缺泡泡。这里在展示层将相邻纯正文
+ * 片段拼回一条。带工具行 / 截图 / 思考的块不参与合并，避免影响既有归属与挂载。
+ * 合并块的 idx 取组内末条（lastIdx），保证"末条正文 / 提出气泡"判定落到正确消息。
+ */
+function compactTurnChildren(children: any[]): any[] {
+  const out: any[] = []
+  let group: any[] = []
+  const flush = () => {
+    if (!group.length) return
+    if (group.length === 1) { out.push(group[0]); return }
+    const first = group[0]
+    const idxs = group.map(g => g.idx)
+    const content = group
+      .map(g => trimMsgContent(g.msg?.content || ''))
+      .filter(Boolean)
+      .join('\n\n')
+    const merged = {
+      ...first,
+      idxs,
+      idx: idxs[idxs.length - 1],
+      msg: { ...first.msg, content, streaming: group.some(g => g.msg?.streaming) },
+    }
+    out.push(merged)
+    group = []
+  }
+  for (const ch of children || []) {
+    const pureText = ch.kind === 'assistant'
+      && !hasReasoning(ch)
+      && !hasTools(ch.idx)
+      && !imageRefsOfAssistant(ch.idx).length
+    const prev = group[group.length - 1]
+    if (pureText && prev && prev.kind === 'assistant'
+      && (prev.msg?.agent_id ?? null) === (ch.msg?.agent_id ?? null)
+      && prev.side === ch.side) {
+      group.push(ch)
+    } else {
+      flush()
+      group = pureText ? [ch] : []
+      if (!pureText) out.push(ch)
+    }
+  }
+  flush()
+  return out
+}
 
 // ③ 连续工具调用分组折叠 + A2A 信封折叠
 const expandedA2a = ref(new Set<number>())
@@ -4371,7 +4621,7 @@ onBeforeUnmount(() => {
               </div>
 
               <!-- a2a-plain：发给当前选中智能体的信封，直接以消息泡泡显示文字内容（独立于过程框） -->
-              <template v-for="ch in it.children.filter((c: any) => c.kind === 'a2a-plain')" :key="'plain-' + ch.idx">
+              <template v-for="ch in compactTurnChildren(it.children).filter((c: any) => c.kind === 'a2a-plain')" :key="'plain-' + ch.idx">
                 <div class="a2a-plain-wrap">
                   <div v-if="extractEnvelopeText(ch.msg.envelope)"
                        class="bubble markdown"
@@ -4386,7 +4636,7 @@ onBeforeUnmount(() => {
               </template>
 
               <!-- 上限/中止提醒：独立可见气泡，不进过程框、不作为最终正文 -->
-              <template v-for="ch in it.children.filter((c: any) => c.kind === 'notice')" :key="'notice-' + ch.idx">
+              <template v-for="ch in compactTurnChildren(it.children).filter((c: any) => c.kind === 'notice')" :key="'notice-' + ch.idx">
                 <div class="notice-wrap">
                   <div class="bubble notice-bubble">
                     <span class="notice-ico">⚠️</span>
@@ -4401,7 +4651,7 @@ onBeforeUnmount(() => {
                 <div class="process-body"
                      :ref="(el) => onProcessBox(it.start, el as HTMLElement | null)"
                      @scroll.passive="onProcessScroll(it.start, $event)">
-                  <template v-for="ch in it.children.filter((c: any) => c.kind !== 'a2a-plain' && c.kind !== 'notice')" :key="ch.kind === 'a2a' ? ch.key : ('a-' + ch.idx)">
+                  <template v-for="ch in compactTurnChildren(it.children).filter((c: any) => c.kind !== 'a2a-plain' && c.kind !== 'notice')" :key="ch.kind === 'a2a' ? ch.key : ('a-' + ch.idx)">
 
                     <!-- a2a 信封组：保留原两级折叠样式，作为本轮过程的一部分按顺序展示 -->
                     <div v-if="ch.kind === 'a2a'" class="a2a-group-wrap">
@@ -4597,9 +4847,82 @@ onBeforeUnmount(() => {
       </div>
       <!-- 悬浮回到底部按钮：距底部较远时出现；position: absolute 悬浮在 chat-box 上、chat-input 上方 -->
       <button v-if="showScrollTopBtn" type="button" class="scroll-bottom-btn" title="回到底部 (End)"
+              :style="{ bottom: (wfState ? wfDockH + 16 : 10) + 'px' }"
               @click="stickBottom = true; scrollToBottom()">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg>
       </button>
+
+      <!-- ============ 工作流状态卡片 ============
+           悬浮在对话区底部、输入区之上（本层与 composer 不是同一个容器）；
+           v-if 用 wfState：智能体在本次会话里真正跑过工作流才出现。
+           默认自动执行不显示按钮；仅 plan 的 AWAIT_CONFIRM 出现确认区。 -->
+      <div v-if="wfState" ref="wfDockEl" class="wf-dock" :class="{ 'is-wait': wfNeedConfirm, 'is-mini': wfCollapsed }"
+           :style="{ '--wf-rgb': wfMeta.rgb }">
+        <!-- 折叠态：靠左的小标志 -->
+        <button v-if="wfCollapsed" type="button" class="wf-mini" :title="wfMiniTitle" @click="toggleWfCollapsed">
+          <span class="wf-mini-ico">{{ wfMeta.letter }}</span>
+          <span class="wf-mini-txt">{{ wfNeedConfirm ? '待确认' : wfStageText }}</span>
+          <span class="wf-mini-bar"><i :style="{ width: wfProgress.pct + '%' }"></i></span>
+        </button>
+
+        <div v-else class="wf-card">
+          <div class="wf-top">
+            <span class="wf-mode"><b>{{ wfMeta.letter }}</b>{{ wfMeta.name }}</span>
+            <span class="wf-stage">{{ wfStageText }}</span>
+            <span class="wf-tag" :class="{ wait: wfNeedConfirm, done: wfIsDone }">
+              <i></i>{{ wfNeedConfirm ? '已暂停' : wfIsDone ? '已完成' : '自动执行' }}
+            </span>
+            <span class="wf-metric">{{ wfProgress.main }}</span>
+            <button type="button" class="wf-fold" title="折叠为小标志" @click="toggleWfCollapsed">−</button>
+          </div>
+          <div class="wf-bar"><i :style="{ width: wfProgress.pct + '%' }"></i></div>
+          <div class="wf-now">{{ wfNowText }}</div>
+
+          <!-- 具体内容：计划正文与任务 / 规格与验收 / 目标与成功标准 -->
+          <div class="wf-content">
+            <template v-if="wfMode === 'plan'">
+              <div class="wf-lab">计划正文</div>
+              <div class="wf-text">{{ wfState.plan_text }}</div>
+              <div class="wf-lab">任务清单 <span>{{ wfProgress.done }}/{{ wfProgress.total }}</span></div>
+              <div v-for="(t, i) in wfPlanTasks" :key="'pt' + i" class="wf-task" :class="t.state">
+                <i></i><span>{{ t.text }}</span>
+              </div>
+            </template>
+
+            <template v-else-if="wfMode === 'spec'">
+              <div class="wf-lab">规格</div>
+              <div class="wf-text">{{ wfSpecBrief }}</div>
+              <div class="wf-lab">任务</div>
+              <div v-for="(t, i) in wfSpecTasks" :key="'st' + i" class="wf-task" :class="t.state">
+                <i></i><span>{{ t.text }}</span>
+              </div>
+              <div class="wf-lab">验收清单 <span>{{ wfProgress.done }}/{{ wfProgress.total }}</span></div>
+              <div v-for="(c, i) in wfChecklist" :key="'ck' + i" class="wf-check" :class="{ pass: c.pass }">
+                <i></i><span>{{ c.text }}</span><em>{{ c.pass ? '通过' : '待验证' }}</em>
+              </div>
+            </template>
+
+            <template v-else>
+              <div class="wf-lab">目标</div>
+              <div class="wf-text">{{ wfState.objective }}</div>
+              <div class="wf-lab">成功标准 <span>阈值 {{ Number(wfState.threshold || 0.8).toFixed(2) }}</span></div>
+              <div v-for="(c, i) in wfCriteria" :key="'gc' + i" class="wf-crit">
+                <i></i><span>{{ c }}</span>
+              </div>
+              <div v-if="wfState.last_gaps" class="wf-gap">缺口：{{ wfState.last_gaps }}</div>
+            </template>
+          </div>
+
+          <!-- 确认区：只在智能体明确需要用户决定时出现；按钮 = 用户的反馈 -->
+          <div v-if="wfNeedConfirm" class="wf-confirm">
+            <div class="wf-q">{{ wfConfirmQ }}</div>
+            <div class="wf-btns">
+              <button type="button" class="wf-btn primary" :disabled="convs.streaming" @click="wfConfirmYes">同意，开始执行</button>
+              <button type="button" class="wf-btn" @click="wfConfirmAdjust">先调整计划</button>
+            </div>
+          </div>
+        </div>
+      </div>
       </div>
 
       <!-- 图片浮窗：8 方向边界改大小，滚轮只缩放图片不动窗口 -->
@@ -5014,6 +5337,129 @@ onBeforeUnmount(() => {
 
 .chat-scroll-wrap { flex: 1; min-height: 0; position: relative; display: flex; flex-direction: column; }
 .chat-box { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 12px 24px; display: flex; flex-direction: column; gap: 14px; }
+
+/* ============ 工作流状态卡片 ============
+   悬浮在对话区底部（chat-scroll-wrap 内、composer 之上），不占输入区；
+   可折叠成靠左的小标志。主题色由 --wf-rgb 注入（plan 蓝 / spec 紫 / goal 青）。 */
+.wf-dock { flex: 0 0 auto; padding: 0 12px 8px; }
+.wf-card {
+  border-radius: 12px;
+  border: 1px solid rgba(var(--wf-rgb), 0.32);
+  background:
+    linear-gradient(180deg, rgba(var(--wf-rgb), 0.11), rgba(var(--wf-rgb), 0.04)),
+    rgba(var(--surface-rgb), 0.10);
+  box-shadow: 0 4px 18px rgba(var(--shadow-rgb), 0.18);
+  backdrop-filter: blur(10px);
+  padding: 8px 11px 8px;
+  font-size: calc(12px * var(--font-scale));
+  color: var(--text);
+}
+.wf-top { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.wf-mode { display: inline-flex; align-items: center; gap: 5px; flex: 0 0 auto; font-weight: 600; font-size: calc(11.5px * var(--font-scale)); }
+.wf-mode b {
+  width: 16px; height: 16px; border-radius: 5px; display: inline-flex; align-items: center; justify-content: center;
+  font-size: 10px; font-weight: 700; line-height: 1;
+  background: rgba(var(--wf-rgb), 0.18); border: 1px solid rgba(var(--wf-rgb), 0.42);
+  color: color-mix(in srgb, rgb(var(--wf-rgb)) 72%, white);
+}
+.wf-stage {
+  flex: 0 0 auto; padding: 1px 7px; border-radius: 999px; font-size: calc(10.5px * var(--font-scale));
+  border: 1px solid rgba(var(--wf-rgb), 0.30); background: rgba(var(--wf-rgb), 0.10);
+  color: color-mix(in srgb, rgb(var(--wf-rgb)) 68%, var(--text));
+}
+.wf-tag { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; flex: 0 0 auto; font-size: calc(10.5px * var(--font-scale)); opacity: .9; }
+.wf-tag i { width: 6px; height: 6px; border-radius: 50%; background: #22c55e; }
+.wf-tag.wait i { background: #f59e0b; animation: wfPulse 1.1s ease-in-out infinite; }
+.wf-tag.done i { background: rgba(var(--text-rgb), 0.42); }
+.wf-metric { flex: 0 0 auto; font-family: Consolas, monospace; font-size: calc(11px * var(--font-scale)); opacity: .85; }
+.wf-fold {
+  flex: 0 0 auto; width: 20px; height: 20px; padding: 0; line-height: 1;
+  border-radius: 6px; border: 1px solid rgba(var(--surface-rgb), 0.18); background: transparent;
+  color: inherit; opacity: .7; cursor: pointer;
+}
+.wf-fold:hover { opacity: 1; background: rgba(var(--surface-rgb), 0.10); }
+.wf-bar { height: 3px; margin: 8px 0 6px; border-radius: 2px; overflow: hidden; background: rgba(var(--surface-rgb), 0.14); }
+.wf-bar i { display: block; height: 100%; background: rgb(var(--wf-rgb)); transition: width .25s ease; }
+.wf-now {
+  font-size: calc(11.5px * var(--font-scale)); opacity: .82; margin-bottom: 6px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.wf-content {
+  max-height: 108px; overflow-y: auto; overscroll-behavior: contain;
+  border-top: 1px dashed rgba(var(--surface-rgb), 0.16); padding-top: 5px;
+}
+.wf-content::-webkit-scrollbar { width: 6px; }
+.wf-content::-webkit-scrollbar-thumb { background: rgba(var(--surface-rgb), 0.22); border-radius: 3px; }
+.wf-lab {
+  display: flex; justify-content: space-between; gap: 8px;
+  font-size: calc(10px * var(--font-scale)); letter-spacing: .04em; opacity: .58; margin: 3px 0 3px;
+}
+.wf-lab span { font-family: Consolas, monospace; opacity: .9; }
+.wf-text {
+  opacity: .88; line-height: 1.5; font-size: calc(11.5px * var(--font-scale));
+  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+}
+.wf-task { display: flex; gap: 6px; align-items: flex-start; line-height: 1.55; padding: 1px 0; }
+.wf-task i {
+  position: relative; flex: 0 0 auto; width: 11px; height: 11px; margin-top: 3px;
+  border-radius: 3px; border: 1px solid rgba(var(--surface-rgb), 0.30);
+}
+.wf-task.done i { border-color: rgb(var(--wf-rgb)); background: rgba(var(--wf-rgb), 0.18); }
+.wf-task.done i::after { content: '✓'; position: absolute; inset: 0; font-size: 9px; line-height: 11px; text-align: center; color: rgb(var(--wf-rgb)); }
+.wf-task.done span { opacity: .58; }
+.wf-task.doing i { border-color: #f59e0b; background: rgba(245, 158, 11, 0.22); }
+.wf-task.doing span { color: #f59e0b; }
+.wf-task.blocked i { border-color: #ef4444; background: rgba(239, 68, 68, 0.20); }
+.wf-check { display: flex; gap: 6px; align-items: flex-start; line-height: 1.55; padding: 1px 0; }
+.wf-check i { position: relative; flex: 0 0 auto; width: 11px; height: 11px; margin-top: 3px; border-radius: 50%; border: 1px solid rgba(var(--surface-rgb), 0.30); }
+.wf-check.pass i { border-color: #22c55e; background: rgba(34, 197, 94, 0.22); }
+.wf-check.pass i::after { content: '✓'; position: absolute; inset: 0; font-size: 8px; line-height: 11px; text-align: center; color: #22c55e; }
+.wf-check span { flex: 1; min-width: 0; }
+.wf-check em { flex: 0 0 auto; font-style: normal; font-size: calc(10px * var(--font-scale)); opacity: .6; }
+.wf-check.pass em { color: #22c55e; opacity: .95; }
+.wf-crit { display: flex; gap: 6px; align-items: flex-start; line-height: 1.55; padding: 1px 0; }
+.wf-crit i { flex: 0 0 auto; width: 4px; height: 4px; margin-top: 6px; border-radius: 50%; background: rgba(var(--wf-rgb), 0.85); }
+.wf-gap { margin-top: 4px; font-size: calc(11px * var(--font-scale)); color: #f59e0b; }
+.wf-confirm { margin-top: 7px; padding-top: 7px; border-top: 1px dashed rgba(245, 158, 11, 0.38); }
+.wf-q { font-size: calc(11.5px * var(--font-scale)); line-height: 1.5; color: #f59e0b; font-weight: 600; }
+.wf-btns { display: flex; gap: 8px; margin-top: 6px; }
+.wf-btn {
+  padding: 4px 10px; border-radius: 8px; cursor: pointer;
+  border: 1px solid rgba(var(--surface-rgb), 0.22); background: rgba(var(--surface-rgb), 0.06);
+  color: inherit; font-size: calc(11.5px * var(--font-scale));
+}
+.wf-btn:hover { background: rgba(var(--surface-rgb), 0.12); }
+.wf-btn.primary { font-weight: 600; border-color: rgba(245, 158, 11, 0.55); background: rgba(245, 158, 11, 0.16); }
+.wf-btn.primary:hover { background: rgba(245, 158, 11, 0.26); }
+.wf-btn:disabled { opacity: .45; cursor: not-allowed; }
+/* 暂停态：整卡转琥珀，保留模式色在进度条上 */
+.wf-dock.is-wait .wf-card {
+  border-color: rgba(245, 158, 11, 0.52);
+  background:
+    linear-gradient(180deg, rgba(245, 158, 11, 0.12), rgba(245, 158, 11, 0.04)),
+    rgba(var(--surface-rgb), 0.10);
+  box-shadow: 0 4px 18px rgba(245, 158, 11, 0.18);
+}
+/* 折叠态小标志：靠左 */
+.wf-mini {
+  display: inline-flex; align-items: center; gap: 7px; padding: 5px 9px;
+  border-radius: 10px; cursor: pointer;
+  border: 1px solid rgba(var(--wf-rgb), 0.36); background: rgba(var(--surface-rgb), 0.10);
+  color: var(--text); backdrop-filter: blur(8px); box-shadow: 0 2px 10px rgba(var(--shadow-rgb), 0.16);
+  font-size: calc(11.5px * var(--font-scale));
+}
+.wf-mini:hover { background: rgba(var(--wf-rgb), 0.14); }
+.wf-dock.is-wait .wf-mini { border-color: rgba(245, 158, 11, 0.55); background: rgba(245, 158, 11, 0.12); }
+.wf-mini-ico {
+  width: 18px; height: 18px; border-radius: 6px; flex: 0 0 auto;
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 10px; font-weight: 700; line-height: 1;
+  background: rgba(var(--wf-rgb), 0.18); border: 1px solid rgba(var(--wf-rgb), 0.42);
+  color: color-mix(in srgb, rgb(var(--wf-rgb)) 72%, white);
+}
+.wf-mini-bar { width: 54px; height: 3px; border-radius: 2px; overflow: hidden; background: rgba(var(--surface-rgb), 0.18); }
+.wf-mini-bar i { display: block; height: 100%; background: rgb(var(--wf-rgb)); transition: width .25s ease; }
+@keyframes wfPulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
 .scroll-bottom-btn {
   position: absolute;
   right: 14px;

@@ -51,25 +51,15 @@ def get_default_interface(interface_id=None) -> tuple:
       interface_dict: { id, name, base_url, api_key, default_model, models:[...] }
       model_name: 具体模型字符串（如 "gpt-4o-mini"）
 
-    策略：
-      - 指定 interface_id → 取对应条目；不存在回退到第一个可用的
-      - 未指定 → 取 model_interfaces 列表里第一个有 default_model 的条目
+    策略（统一由 core.model_interfaces 解析，与智能体运行完全一致）：
+      - 指定 interface_id → 取对应条目；不存在则回退默认
+      - 未指定 → 设置页「设为默认」的接口（settings.default_model_interface）
+      - 未设置/该接口已删除 → 列表里第一个有 default_model 的条目 → 列表第一个
       - 完全没有任何接口 → 返回 ({}, "gpt-4o-mini") 兜底
     """
-    from core.store import load, get_by
-    interface = {}
-    if interface_id is not None:
-        interface = get_by("model_interfaces", interface_id) or {}
-    if not interface:
-        ifs = load("model_interfaces") or []
-        for it in ifs:
-            if it.get("default_model"):
-                interface = it
-                break
-        if not interface and ifs:
-            interface = ifs[0]
-    model = (interface or {}).get("default_model") or "gpt-4o-mini"
-    return interface, model
+    from core.model_interfaces import resolve_interface, resolve_model
+    interface = resolve_interface(interface_id)
+    return interface, resolve_model(interface)
 
 
 async def _llm_async_core(user_prompt: str, sys_prompt: str | None = None,

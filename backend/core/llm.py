@@ -650,6 +650,23 @@ def _sanitize_payload(payload: dict) -> None:
     payload["messages"] = fixed
 
 
+def _public_messages(messages: list) -> list:
+    """剥离运行时内部标记（`_img_followup` / `_img_sent` 等以下划线开头的键）的消息副本。
+
+    这些键只供运行时做轮次间识别（图片是否已发给模型看过），不能进入上游 payload
+    —— 严格的 OpenAI 兼容网关会因为未知字段直接 400。这里只做浅拷贝，content 等
+    字段原样共享，不改动调用方的消息。
+    """
+    out: list = []
+    for m in messages or []:
+        if isinstance(m, dict):
+            out.append({k: v for k, v in m.items()
+                        if not (isinstance(k, str) and k.startswith("_"))})
+        else:
+            out.append(m)
+    return out
+
+
 async def chat(interface: dict, model: str, messages: list, stream: bool = False, tools: list | None = None,
                tool_choice: str = "auto", reasoning_level: str = "off") -> AsyncGenerator:
     """调用 LLM，支持流式/非流式。
@@ -665,7 +682,7 @@ async def chat(interface: dict, model: str, messages: list, stream: bool = False
     """
     url = interface.get("url", "").rstrip("/") + "/chat/completions"
     headers = {"Authorization": f"Bearer {interface.get('api_key','')}", "Content-Type": "application/json"}
-    payload = {"model": model, "messages": messages, "stream": stream}
+    payload = {"model": model, "messages": _public_messages(messages), "stream": stream}
     # 工具名规范化反向映射（上游合法名 → 内部原名），流式接收 tool_call 时据此还原
     name_decode: dict[str, str] = {}
     # tools / tool_choice 注入策略（兼容性优先）：

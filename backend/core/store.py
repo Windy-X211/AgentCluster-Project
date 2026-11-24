@@ -292,7 +292,7 @@ DEFAULT_SETTINGS = {
                         "file.search", "file.find", "workspace.search", "cmd.run"],
     "default_skills": [],
     "default_plugins": [],
-    "max_tool_rounds": 50,
+    "max_tool_rounds": 500,
     # 独立对话模式（无画布）下的默认输出目录；为空则回退到进程 CWD
     "default_workdir": "",
     # 工作区历史记录（绝对路径列表，新在前）：输入框工作区下拉的数据源；

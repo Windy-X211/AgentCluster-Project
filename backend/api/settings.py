@@ -16,6 +16,11 @@ def get_settings():
 def update_settings(data: dict):
     cur = load("settings")
     _validate(data)
+    # 更新前「实际生效的默认接口」：可能来自 settings 登记，也可能是列表回退的那一个。
+    # 用它做迁移基准，才能覆盖「从未点过设为默认」的老数据。
+    from core.model_interfaces import default_interface, coerce_id
+    old_registered = coerce_id(cur.get("default_model_interface"))
+    old_effective = coerce_id(default_interface().get("id"))
     cur.update(data)
     save("settings", cur)
     # 权限设置改了要立刻生效（否则最多延迟 2s 缓存）
@@ -25,6 +30,19 @@ def update_settings(data: dict):
             permissions.invalidate_cache()
         except Exception:
             pass
+    # 默认接口改了：原本指向旧默认的智能体一并改回「跟随默认」，
+    # 否则它们会继续被钉在旧接口上（设置页改了默认却不生效）。
+    # 注意：前端每次保存都会回传整个 settings 对象，必须比对「登记值」是否真的变了，
+    # 否则保存别的不相关设置也会触发迁移。
+    new_registered = coerce_id(cur.get("default_model_interface"))
+    if "default_model_interface" in data and new_registered != old_registered:
+        try:
+            from core.model_interfaces import on_default_changed
+            moved = on_default_changed(old_effective, new_registered)
+            if moved:
+                print(f"[settings] 默认接口已切换，{moved} 个跟随默认的智能体已同步", flush=True)
+        except Exception as e:
+            print(f"[settings] 同步默认接口失败（不影响设置保存）：{e}", flush=True)
     return cur
 
 

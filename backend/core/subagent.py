@@ -353,7 +353,7 @@ def run_subagent(name: str, role: str, task: str, commands: list | None = None,
     result["_sub_events"]（主循环取出后放 tool 消息 sub_process 字段落库，
     前端历史加载可恢复）。
     """
-    from core.store import load
+    from core.model_interfaces import resolve_interface, resolve_model
 
     name = (name or "").strip() or "子智能体"
     role = (role or "").strip()
@@ -369,10 +369,10 @@ def run_subagent(name: str, role: str, task: str, commands: list | None = None,
     interface = ctx.get("interface")
     model = ctx.get("model")
     if not interface:
-        interface = (load("model_interfaces") or [{}])[0]
+        interface = resolve_interface()
     if not interface:
         return {"ok": False, "error": "未配置模型接口，无法派生子智能体"}
-    model = model or interface.get("default_model") or "gpt-4o-mini"
+    model = resolve_model(interface, model)
 
     allowed_cmds, allowed_plugins, denied_cmds, denied_plugins = _resolve_capabilities(commands, ctx)
     # 轮次：显式传 max_rounds → 主智能体自定义；未填 → 继承主智能体已设置的

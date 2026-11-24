@@ -115,8 +115,8 @@ const defaults = ref<{ commands: string[]; skills: string[]; plugins: string[] }
   commands: [], skills: [], plugins: [],
 })
 
-// 工具调用最大轮数（可自定义，默认 50）
-const maxRounds = ref<number>(50)
+// 工具调用最大轮数（可自定义，默认 500）
+const maxRounds = ref<number>(500)
 
 // 统一能力选择器（与 AgentEditDialog 同款）
 const pickerOpen = ref<string | null>(null)
@@ -661,7 +661,19 @@ async function saveIface() {
   else await models.create(clean)
   closeDialog(); await models.fetch()
 }
-async function setDefaultIface(id: number) { await settings.update({ default_model_interface: id }) }
+async function setDefaultIface(id: number) {
+  await settings.update({ default_model_interface: id })
+  // 后端会把原本指向旧默认接口的智能体改回「跟随默认」，刷新列表让界面立即同步
+  try { await agents.fetch() } catch { /* 忽略：不影响设置已保存 */ }
+}
+/** 当前生效的默认接口：设置里登记的那个；未登记 / 已删除 → 接口列表第 0 个 */
+const defaultIfaceId = computed(() => settings.defaultInterfaceId(models.list))
+async function removeIface(id: number) {
+  await models.remove(id)
+  // 删掉的是默认接口时后端会清空登记，并把引用它的智能体改回「跟随默认」→ 同步本地
+  try { settings.data = await api.settings.get() } catch { /* ignore */ }
+  try { await agents.fetch() } catch { /* ignore */ }
+}
 async function fetchIfaceModels() {
   if (fetchingModels.value) return
   const url = (ifaceForm.value.url || '').trim()
@@ -869,21 +881,25 @@ const agentGroupOptions = computed(() => {
           <span>模型接口</span>
           <button class="btn" @click="openNew">+ 新建接口</button>
         </div>
+        <div class="hint-empty" style="margin-bottom: 8px">
+          默认接口是「没有单独指定接口」的智能体实际调用的接口（含子智能体 / 智能搜索）；
+          切换后它们立即改用它。
+        </div>
         <table class="tbl" v-if="models.list.length">
           <thead><tr><th>名称</th><th>URL</th><th>默认模型</th><th>可用模型</th><th style="width:240px"></th></tr></thead>
           <tbody>
             <tr v-for="m in models.list" :key="m.id">
               <td>
                 {{ m.name }}
-                <span class="tag" v-if="settings.data.default_model_interface === m.id">默认</span>
+                <span class="tag" v-if="defaultIfaceId === m.id">默认</span>
               </td>
               <td class="mono">{{ m.url }}</td>
               <td>{{ m.default_model }}</td>
               <td class="mono sm-cell">{{ (m.models || []).join(', ') || '—' }}</td>
               <td class="actions">
-                <button class="btn ghost" v-if="settings.data.default_model_interface !== m.id" @click="setDefaultIface(m.id)">设为默认</button>
+                <button class="btn ghost" v-if="defaultIfaceId !== m.id" @click="setDefaultIface(m.id)">设为默认</button>
                 <button class="btn ghost" @click="edit(m)">编辑</button>
-                <button class="btn ghost" @click="models.remove(m.id)">删除</button>
+                <button class="btn ghost" @click="removeIface(m.id)">删除</button>
               </td>
             </tr>
           </tbody>

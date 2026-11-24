@@ -1,6 +1,6 @@
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
-from core.store import load, upsert, delete_by, get_by, next_id
+from core.store import load, save, upsert, delete_by, get_by, next_id
 from core.reasoning_detector import ReasoningDetector, detect_protocol, inject_reasoning_payload
 import httpx
 
@@ -128,7 +128,16 @@ def create_iface(i: IfaceIn):
     item = i.model_dump()
     item["model_windows"] = _norm_windows(item.get("model_windows"))
     item["id"] = next_id("model_interfaces")
-    return upsert("model_interfaces", item)
+    was_empty = not load("model_interfaces")
+    saved = upsert("model_interfaces", item)
+    # 第一个接口自动成为默认接口：设置页「设为默认」才有明确落点，
+    # 未指定接口的智能体也能立即用上它。
+    if was_empty:
+        cur = load("settings") or {}
+        if cur.get("default_model_interface") is None:
+            cur["default_model_interface"] = item["id"]
+            save("settings", cur)
+    return saved
 
 
 @router.get("/{iid}")
@@ -148,7 +157,17 @@ def update_iface(iid: int, i: IfaceIn):
 
 @router.delete("/{iid}")
 def remove_iface(iid: int):
-    return {"ok": delete_by("model_interfaces", iid)}
+    ok = delete_by("model_interfaces", iid)
+    if ok:
+        from core.model_interfaces import coerce_id, reassign_agents
+        cur = load("settings") or {}
+        # 删掉的就是默认接口 → 清空登记，让解析重新回退到列表里的下一个
+        if coerce_id(cur.get("default_model_interface")) == coerce_id(iid):
+            cur["default_model_interface"] = None
+            save("settings", cur)
+        # 引用该接口的智能体改为「跟随默认」，避免继续指向已删除的接口
+        reassign_agents({iid})
+    return {"ok": ok}
 
 @router.get("/{iid}/reasoning/{model_name:path}")
 async def detect_reasoning(iid: int, model_name: str):

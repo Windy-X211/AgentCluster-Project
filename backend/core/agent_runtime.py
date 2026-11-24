@@ -22,8 +22,10 @@
 """
 import json, asyncio, os, time, re, logging, threading
 from datetime import datetime
+from pypinyin import lazy_pinyin
 from typing import Any
 from core.store import load, save, upsert, upsert_async, get_by, next_id
+from core.model_interfaces import resolve_interface
 import core.store as store  # 运行时访问 store.ROOT（可变，set_root() 会修改）
 from core import run_registry  # 运行期共享会话对象（并发按智能体运行的落库一致性）
 from core.llm import chat_with_failover as chat, ModelDegenerateError, ModelRepetitionError, _encode_tool_name
@@ -311,7 +313,7 @@ A2A_MAX_RELAY_DEPTH = 6   # 消息接力（cluster.send_message / 自动回复�
                           # 超过则不再处理发送，配合 MAX_CALL 预算双重防递归爆炸
 
 
-DEFAULT_MAX_TOOL_ROUNDS = 50  # 避免 LLM 死循环的默认上限，可在 settings.max_tool_rounds 自定义
+DEFAULT_MAX_TOOL_ROUNDS = 500  # 避免 LLM 死循环的默认上限，可在 settings.max_tool_rounds 自定义
 
 
 # ===== Token 预算控制 =====
@@ -381,6 +383,52 @@ def _data_url_from_file(path: str) -> str | None:
     import base64 as _b64
     b64 = _b64.b64encode(raw).decode("ascii")
     return f"data:{mime};base64,{b64}"
+
+
+# —— 多模态图片的体积上限：超过则先降采样重编码再内联 ——
+# 原图直接 base64 内联有两个问题：单次请求体会到几百 KB~几 MB（贵，且容易撞上游
+# body 限制）；大字符串还会把上下文估算带偏。降采样后最长边 ≤ 768px，既够模型看清
+# 截图内容，体积也回落到 100~300KB 量级。
+_IMG_EMBED_MAX_BYTES = 512 * 1024   # 原图超过该字节数 → 降采样
+_IMG_EMBED_MAX_DIM = 768            # 降采样后的最长边（像素）
+
+
+def _shrink_image_to_data_url(path: str, max_dim: int = _IMG_EMBED_MAX_DIM) -> str | None:
+    """把大图降采样 / 重编码成 data URL；Pillow 缺失或解码失败返回 None。
+
+    带 alpha 的图保留 PNG（保住透明通道），其余转 JPEG(q=80) 换体积。
+    返回 None 时调用方回退原图，不影响功能。
+    """
+    try:
+        from PIL import Image  # 软依赖：解释器没装 Pillow 就跳过降采样
+    except Exception:
+        return None
+    try:
+        import base64
+        import io
+        resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
+        with Image.open(path) as im:
+            im.load()
+            has_alpha = im.mode in ("RGBA", "LA", "PA") or (
+                im.mode == "P" and "transparency" in im.info)
+            if max(im.size) > max_dim:
+                ratio = max_dim / float(max(im.size))
+                im = im.resize((max(1, int(im.size[0] * ratio)),
+                                max(1, int(im.size[1] * ratio))), resample)
+            buf = io.BytesIO()
+            if has_alpha:
+                im.save(buf, format="PNG", optimize=True)
+                mime = "image/png"
+            else:
+                im.convert("RGB").save(buf, format="JPEG", quality=80, optimize=True)
+                mime = "image/jpeg"
+        raw = buf.getvalue()
+        if not raw:
+            return None
+        return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+    except Exception as e:
+        logger.warning("[agent_runtime] 图片降采样失败（回退原图）: %s", e)
+        return None
 
 
 def _guess_image_mime_from_b64_prefix(b64_head: str) -> str | None:
@@ -521,6 +569,13 @@ def _build_image_followup(result: Any) -> dict | None:
     if isinstance(file_path, str) and file_path:
         url = _data_url_from_file(file_path)
         if url:
+            # 大图先降采样再内联：控请求体大小，也控上下文占用
+            try:
+                too_big = os.path.getsize(file_path) > _IMG_EMBED_MAX_BYTES
+            except Exception:
+                too_big = False
+            if too_big:
+                url = _shrink_image_to_data_url(file_path) or url
             data_urls.append(url)
 
     # —— 统一提取 data URL 字段 ——
@@ -539,39 +594,43 @@ def _build_image_followup(result: Any) -> dict | None:
     return {"role": "user", "content": content, "_img_followup": True}
 
 
-def _strip_prev_image_followups(messages: list[dict], keep_from_idx: int = 0) -> list[dict]:
-    """把 messages 里**之前轮次**追加的图片多模态 followup 替换为简短占位文本。
+def _mark_img_followups_sent(messages: list[dict]) -> None:
+    """标记「本次请求将携带」的图片 followup：模型看过一次后，后续轮次改占位。
 
-    修复 keep_last 缺陷：改用 keep_from_idx 明确保留哪一段——index >= keep_from_idx
-    的 img_followup 是"当前轮刚追加、LLM 还没看过的"，保留原样；
-    index < keep_from_idx 的是之前轮次的，替换为占位文本。
-
-    典型调用方式：
-      - 每轮 chat() 之前，keep_from_idx = 上一轮工具执行完后的 messages 长度
-        （即 messages 中本轮 tool result / img_followup 起点的 index）。
-
-    额外职责：返回前 pop 掉所有消息里的 `_img_followup` 内部标记。
-    这个标记只用于轮次间的识别，不应进入 LLM API payload。
+    与 _strip_prev_image_followups 配对使用：先标记（发送前），后替换（下一轮开局）。
     """
-    stripped: list[dict] = []
-    for idx, m in enumerate(messages):
-        # 先复制并清理标记
-        entry = {k: v for k, v in m.items() if k != "_img_followup"}
-        if m.get("_img_followup") and idx < keep_from_idx:
-            old_content = m.get("content")
-            # 统计原 content 里图片数量（占位提示里带上，方便模型回忆"之前有几张图"）
-            img_count = 0
-            if isinstance(old_content, list):
-                for part in old_content:
-                    if isinstance(part, dict) and part.get("type") == "image_url":
-                        img_count += 1
-            placeholder = (
-                f"[上一轮工具返回的 {img_count} 张图片已省略，"
-                f"完整内容仅在当轮 LLM 调用时提供过。如需重新查看请重新调用工具。]"
-            )
-            entry["content"] = placeholder
-        stripped.append(entry)
-    return stripped
+    for m in messages:
+        if isinstance(m, dict) and m.get("_img_followup"):
+            m["_img_sent"] = True
+
+
+def _strip_prev_image_followups(messages: list) -> list:
+    """把**已经发送过一次**的图片 followup 就地替换为简短占位文本。
+
+    语义：图片只在「刚获取到、模型第一次看到」的那次请求里以多模态形式发送；
+    请求发出前由 _mark_img_followups_sent 打上 `_img_sent` 标记，下一轮开始时就地
+    换成占位文本——历史里的图片不再反复传给模型（既省带宽也省上下文）。
+
+    ⚠️ 旧实现按 messages 下标（keep_from_idx）判断，且在首轮就把 `_img_followup`
+    标记 pop 掉了：图片一旦在「保留」分支被复制，后续轮次再也认不出它，大 base64
+    会一直留在 messages 里反复发送。这里改用「发送即标记」的显式状态，不依赖下标。
+    """
+    for m in messages:
+        if not isinstance(m, dict) or not m.get("_img_followup") or not m.get("_img_sent"):
+            continue
+        old_content = m.get("content")
+        img_count = 0
+        if isinstance(old_content, list):
+            for part in old_content:
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    img_count += 1
+        m["content"] = (
+            f"[此前工具返回的 {img_count} 张图片已省略（图片只在获取当轮提供给模型一次）。"
+            f"如需重新查看，请重新调用工具。]"
+        )
+        m.pop("_img_followup", None)
+        m.pop("_img_sent", None)
+    return messages
 
 
 _IMG_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
@@ -973,6 +1032,25 @@ def _agent_tools(agent: dict) -> list:
                         skills, agent=agent)
 
 
+def _name_to_pinyin_slug(name: str) -> str:
+    """把中文/混合名字转为合法文件夹 slug：中文转拼音小写、去空格，保留字母数字，连字符分隔。
+
+    示例："小明的助手" → "xiao-ming-de-zhu-shou"；"Data-Analyzer" → "data-analyzer"；
+    空字符串或全非法字符 → "agent"。
+    """
+    if not name:
+        return "agent"
+    # 先用 pypinyin 把中文字符转成拼音
+    try:
+        raw = " ".join(lazy_pinyin(name))
+    except Exception:
+        raw = name
+    # 小写化、把非字母数字替换成空格、压缩多余空格
+    lower = raw.lower()
+    cleaned = re.sub(r"[^a-z0-9]+", "-", lower).strip("-")
+    return cleaned or "agent"
+
+
 def _tool_capability_brief(tools: list) -> str:
     """把 tools 渲染成 system prompt 里的精简能力清单：工具名 + 一句话描述（不注入参数细节）。"""
     lines: list[str] = []
@@ -1060,6 +1138,7 @@ def _system_prompt(agent: dict, tools: list, cluster_context: str = "", canvas_i
     parts = [agent.get("system_prompt") or "你是一个智能体。"]
     agent_name = agent.get("name", "智能体")
     if agent_name: parts.append(f"\n你的名字: {agent_name}")
+    agent_pinyin_slug = _name_to_pinyin_slug(agent_name) if agent_name else "agent"
     # 集群模式下历史消息会带 `[发言者名]` 标注（供你分辨谁说的），但那是**历史标注格式**，
     # 不是你的输出格式。不写死这条约束时，模型会照抄自己带前缀的历史，正文开头自带 `[名字]`。
     if canvas_id is not None:
@@ -1084,11 +1163,9 @@ def _system_prompt(agent: dict, tools: list, cluster_context: str = "", canvas_i
         parts.append(
             f"\n## 工作区文件夹（硬性约束，必须遵守）\n"
             f"{'当前会话绑定了工作区' if canvas.get('_scope') == 'session' else '当前画布绑定了工作区'}：`{wd}`\n"
-            f"- 所有 file.read / file.write / file.structure / cmd.run 会以它为基准解析相对路径；"
-            f"- 保存文件**一律用相对路径**，例如 file.write(path='report.md', content='...') "
-            f"会写入 `{wd}\\report.md`；\n"
-            f"请始终用相对路径让文件自动落在工作区内；"
-            f"- 不要在后端目录下生成任何产出物，所有产出集中在 `{wd}` 方便用户统一查看。"
+            f"- 所有 file.read / file.write / file.structure / cmd.run 会以它为基准解析相对路径；\n"
+            f"- 默认使用相对路径使文件落入工作区，例如 file.write(path='report.md', content='...') "
+            f"会写入 `{wd}\\report.md`；如果工具要求使用绝对路径，则需要注意落盘位置正确。"
             + ("\n- 系统已自动创建此目录。" if not dir_ok else "")
             + probe_note
         )
@@ -1109,6 +1186,28 @@ def _system_prompt(agent: dict, tools: list, cluster_context: str = "", canvas_i
             "或等待画布绑定工作区后再使用相对路径。"
             + probe_note
         )
+    # —— 临时文件管理规则（两种情况都注入，确保智能体知道自己的安全临时目录）——
+    _agent_tmp_subdir = os.path.join(".agentcluster", agent_pinyin_slug)
+    if canvas and canvas.get("workdir"):
+        _agent_tmp_abs = os.path.join(canvas["workdir"], _agent_tmp_subdir)
+        _tmp_path_hint = f"`{_agent_tmp_abs}`（工作区内相对路径：`{_agent_tmp_subdir.replace(os.sep, '/')}`）"
+    else:
+        _tmp_path_hint = f"工作区绑定后将为：`<工作区>/{_agent_tmp_subdir.replace(os.sep, '/')}`"
+    parts.append(
+        "\n## 临时文件管理（硬性约束，必须遵守）\n"
+        "每次接收到**新任务**时，必须遵守以下规则以保持工作区整洁：\n\n"
+        f"1. **独立项目文件夹**：为每次任务在工作区内创建一个独立的项目文件夹，"
+        f"建议命名：`任务主题_日期`（如 `市场调研报告_20251124`）。所有最终产出物放在这个文件夹里。\n\n"
+        f"2. **临时/中间文件**：所有临时文件（草稿、缓存、中间数据、测试输出、API 响应副本等）"
+        f"一律存放在你的专属临时目录：\n"
+        f"   {_tmp_path_hint}\n"
+        f"   - 你的名字拼音 slug：`{agent_pinyin_slug}`（系统自动生成）\n"
+        f"   - 这个目录专门用于存放本智能体的临时文件，**最终产出物不要放这里**。\n"
+        f"   - 开始新任务前，先创建或清空这个临时目录；已有内容是上一轮任务遗留的，需要清理。\n\n"
+        f"3. **完成后清理**：任务完成时，在给出最终回复之前，必须清空并删除临时目录下的所有文件，"
+        f"但不要删除 `.agentcluster/{agent_pinyin_slug}/` 目录本身（方便下次任务复用）。"
+        f"只清理临时文件，项目文件夹里的最终产出物保留。"
+    )
     # 规章制度（画布顶部「📋 规章制度」维护；按当前画布隔离，默认全员，可限定智能体）
     rules = _rules_for_agent(agent.get("id"), canvas_id)
     if rules:
@@ -1831,7 +1930,8 @@ async def agent_reply(conversation_id: int, agent: dict, user_input: str, mode: 
     # —— 并行模式下的模型分配：每个 agent 占用一个不同的模型槽 ——
     cur_task = asyncio.current_task()
     owner_tag = f"{conversation_id}|{agent.get('id')}|{id(cur_task)}"
-    interface = get_by("model_interfaces", agent.get("interface_id")) or (load("model_interfaces") or [{}])[0]
+    # 接口解析统一走 core.model_interfaces：未指定接口的智能体跟随设置页的默认接口
+    interface = resolve_interface(agent.get("interface_id"))
     try:
         selected_model = await _occupy_model(agent, interface, owner_tag, canvas)
     except Exception:
@@ -1906,7 +2006,7 @@ async def _agent_reply_inner(conversation_id: int, agent: dict, user_input: str,
 
     # 选定模型 + 接口：由 agent_reply 入口统一分配好存进 turn（并行模式下可能挑了
     # default_model 之外的槽；串行模式直接等于 agent.model 或 interface.default_model）
-    interface = turn.get("_model_interface") or get_by("model_interfaces", agent.get("interface_id")) or (load("model_interfaces") or [{}])[0]
+    interface = turn.get("_model_interface") or resolve_interface(agent.get("interface_id"))
     model = turn.get("_model") or agent.get("model") or interface.get("default_model") or "gpt-4o-mini"
 
     # 可用 tools（linked 集群模式下，仅画布上有连线的智能体注入 call 发送消息工具；
@@ -2288,12 +2388,6 @@ async def _agent_reply_inner(conversation_id: int, agent: dict, user_input: str,
     # （linked 直连慢通道时 content 本就等于 user_input，剔除是幂等的）
     user_msg_ref["content"] = user_input
     verify_retry_count = 0  # 验证器未通过时的修正轮数
-    # 图片省略边界：本轮 tool 执行起点的 messages index。
-    # chat 前 strip 时，index < _tool_round_start 的 img_followup → 替换为占位
-    # （已被之前 LLM 看过）；>= _tool_round_start 的保留完整（当前轮刚追加，本轮 LLM 还没看过）。
-    # 初始化为 0：进入 for 循环时 messages 里所有 img_followup（linked / 快通道降级追加的）
-    # 都还没被 LLM 看过，第一轮 chat 前全部保留。
-    _tool_round_start = 0
     _text_history: list[str] = []  # 记录每轮 assistant 纯文本签名，用于循环检测
     _tool_sig_prev: tuple | None = None  # 上一轮工具调用签名（规范化后）
     _tool_sig_streak = 0                  # 与上一轮签名相同的连续轮数
@@ -2332,6 +2426,13 @@ async def _agent_reply_inner(conversation_id: int, agent: dict, user_input: str,
         _round_invalid_calls: list[dict] = []
         _upstream_error = False  # 上游返回非 200（如 400）时置位，跳过本轮后续处理
 
+        # —— 每轮 LLM 调用前：把**已经发给模型看过一次**的图片 followup 换成占位文本 ——
+        # 图片只在获取当轮以多模态形式发送一次；发送前打 `_img_sent` 标记，下一轮开
+        # 局即替换为占位，历史里的图片不再反复传给模型（省带宽、省上下文）。
+        # ⚠️ 必须放在下面的"运行中压缩检查"之前：否则压缩线判定会把还没换掉的大图
+        # data URL 一起算进去（历史上正是这个顺序导致压缩被提前误触发）。
+        messages = _strip_prev_image_followups(messages)
+
         # —— 运行中压缩检查（不打断轨迹）：达到压缩线 → 压缩该智能体的历史视图 → 就地重建 LLM 上下文 → 继续本轮调用 ——
         # 长任务多轮工具循环中上下文会持续增长，仅在轮次开头（上一轮 assistant/tool 已落库后）
         # 检查：压缩只写 conv.agent_compactions[agent_id]（智能体级，不动共享 conv.messages），
@@ -2351,20 +2452,18 @@ async def _agent_reply_inner(conversation_id: int, agent: dict, user_input: str,
                     _limit = int(_mw_fn(interface, model) * _cs["threshold"])
                     _total = _et(messages[0].get("content")) + sum(_emt(m) for m in messages[1:])
                     if _limit > 0 and _total > _limit:
-                        # force=True：本轮实际发给 LLM 的上下文（_total，含纠错反馈/图片 followup 等
-                        # 仅在内存 messages、尚未落库的瞬态消息）已确认超线；maybe_compress 内部会再用
-                        # agent_view（仅 conv.messages 已落库历史）重算 total，可能比 _total 小而导致
-                        # 误判"未达线"跳过压缩。此处跳过该冗余判定，只保留"是否存在可压缩区间"的安全检查。
-                        _cinfo = await _mc(conv, agent, interface, model, system_prompt_base, force=True)
+                        # observed_total：把本轮真实上下文的估算交给 maybe_compress 做压缩线判定
+                        # （含仅内存、未落库的纠错反馈；图片已按视觉固定开销折算），
+                        # 不再用 force 短路复核——避免估算口径不一致时"无条件压缩"。
+                        _cinfo = await _mc(conv, agent, interface, model, system_prompt_base,
+                                           observed_total=_total)
                         if _cinfo:
                             _rebuilt = [messages[0]]
                             _rebuilt.extend(_build_history_entries(
                                 _av(conv, agent.get("id")), mode, speaker_names, agent.get("id")))
                             messages[:] = _rebuilt
-                            # 重建后历史中已无图片 followup，重置本轮起点标记
-                            _tool_round_start = len(messages)
-                            yield (f"RN:（上下文达到压缩线：已把 {_cinfo['dropped']} 条较早历史压缩为摘要，"
-                                   f"压缩前估算 {_cinfo['tokens_before']} token，继续当前任务）\n")
+                            yield (f"RN:（上下文超长：已把 {_cinfo['dropped']} 条较早历史压缩为摘要，"
+                                   f"估算 {_cinfo['tokens_before']} token / 压缩线 {_cinfo['limit']} token，继续当前任务）\n")
                             # CX: 携带该智能体压缩状态 → 前端即时补写 conv.agent_compactions，
                             # 让流式中的历史压缩遮挡摘要卡片立即显示（无需等 streaming 结束）
                             yield (f"CX:{json.dumps({'agent_id': agent.get('id'),
@@ -2375,12 +2474,9 @@ async def _agent_reply_inner(conversation_id: int, agent: dict, user_input: str,
                 # 压缩任何异常都不打断本轮运行（保持原上下文继续）
                 logger.warning("[agent_runtime] 运行中压缩失败（忽略，继续原上下文）: %s", _ce)
 
-        # —— 每轮 LLM 调用前：把之前轮次追加的图片多模态 followup 替换为占位文本 ——
-        # 完整 base64 data URL 只在图片产生的当轮让 LLM 看到即可，后续轮次继续携带
-        # 会让 context 被几万字节的 data URL 撑爆。替换后保留对话链条结构，但 token 开销
-        # 降到几乎为零。最近一轮的图片 followup 保留（本轮 LLM 还没回过，必须让它看到）。
-        messages = _strip_prev_image_followups(messages, keep_from_idx=_tool_round_start)
-
+        # 本轮请求马上会把「尚未发送过」的图片 followup 发给模型：先打标记，
+        # 下一轮开局 _strip_prev_image_followups 就会把这些图换成占位文本。
+        _mark_img_followups_sent(messages)
         _gen = chat(interface, model, messages, stream=True, tools=tools or None, tool_choice=tool_choice, reasoning_level=agent.get("reasoning_level", "off"))
         _garbage_hits = 0        # 流式重复垃圾命中次数
         _garbage_buf = ""        # 滚动文本窗口（用于重复字符检测）
@@ -2646,10 +2742,6 @@ async def _agent_reply_inner(conversation_id: int, agent: dict, user_input: str,
 
         # —— 有 tool_calls → 执行并回灌，继续循环 ——
         if assistant_tool_calls:
-            # 记录本轮 tool result / img_followup 追加的起点 index。
-            # 下一轮 chat 前 strip 时，index >= 此值的 img_followup 要保留
-            # （本轮刚追加，本轮 LLM 还没看过）；< 此值的是之前轮次的，替换为占位。
-            _tool_round_start = len(messages)
             _round_img_followups: list[dict] = []
             exec_mode = turn.get("_locked_exec_mode", "serial")
             _send_handled = False  # 串行：一轮只允许给一个目标发送（并行不限，可多目标）

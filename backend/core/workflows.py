@@ -43,17 +43,27 @@ def init_workflow(mode: str) -> dict:
     return base
 
 
+def read_workflow(conv_id: int, agent_id: int, mode: str) -> dict | None:
+    """只读工作流状态：文件不存在 / 损坏 / 模式不匹配 → None（不做初始化）。
+
+    供前端工作流卡片查询用，避免"从没调用过工作流"也返回一个空白状态。
+    """
+    p = _wf_path(conv_id, agent_id)
+    if not p.exists():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if isinstance(data, dict) and data.get("mode") == mode:
+        return data
+    return None
+
+
 def load_workflow(conv_id: int, agent_id: int, mode: str) -> dict:
     """读取工作流状态；不存在或损坏则初始化。mode 不匹配也重新初始化。"""
-    p = _wf_path(conv_id, agent_id)
-    if p.exists():
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and data.get("mode") == mode:
-                return data
-        except Exception:
-            pass
-    return init_workflow(mode)
+    data = read_workflow(conv_id, agent_id, mode)
+    return data if data is not None else init_workflow(mode)
 
 
 def save_workflow(conv_id: int, agent_id: int, wf: dict) -> None:

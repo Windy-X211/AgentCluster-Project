@@ -44,7 +44,7 @@ onMounted(async () => {
   defaults.value.commands = [...(settings.data.default_commands || [])]
   defaults.value.skills   = [...(settings.data.default_skills   || [])]
   defaults.value.plugins  = [...(settings.data.default_plugins  || [])]
-  maxRounds.value = Number(settings.data.max_tool_rounds) || 50
+  maxRounds.value = Number(settings.data.max_tool_rounds) || 500
 })
 
 const availableByType = (type: string) => {
@@ -163,7 +163,7 @@ function persistDefaults() {
   })
 }
 function persistMaxRounds() {
-  const v = Math.max(1, Math.floor(Number(maxRounds.value) || 50))
+  const v = Math.max(1, Math.floor(Number(maxRounds.value) || 500))
   maxRounds.value = v
   settings.update({ max_tool_rounds: v })
 }
@@ -237,7 +237,7 @@ function displayLabel(type: string, key: string): string {
       <div class="cap-block">
         <div class="cap-header">
           <span class="cap-title">工具调用最大轮数</span>
-          <span class="hint-empty">单次回复最多迭代轮数，默认 50，失焦即保存</span>
+          <span class="hint-empty">单次回复最多迭代轮数，默认 500，失焦即保存</span>
         </div>
         <input class="input rounds-input" type="number" min="1" step="1"
                v-model.number="maxRounds" @change="persistMaxRounds" />

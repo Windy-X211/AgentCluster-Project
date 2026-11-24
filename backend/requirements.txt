@@ -6,7 +6,10 @@ python-multipart>=0.0.9
 python-dotenv>=1.0
 apscheduler>=3.10
 pypdf>=4.0
+pypinyin>=0.50
 
 python-pptx>=1.0
 openpyxl>=3.1
+
+Pillow>=10.0      # 多模态大图降采样（缺失时自动跳过降采样，不影响主流程）
 

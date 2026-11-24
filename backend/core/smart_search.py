@@ -8,10 +8,16 @@
         · 不足 → 继续搜索（换关键词 / 读取更多候选文件）；
         · 工作区确无相关 → 输出「未找到」反馈。
 
+能力边界：
+    - 只检索**本地项目工作区**内的文件，不联网、不访问互联网资源；
+      不能提供下载链接、公开素材库、网页教程等网络结果。
+
 设计要点：
     - 只向子智能体暴露"搜索 / 读取"类命令（file.search / file.find / workspace.search /
       file.read / file.structure），不暴露任何写操作，保证智能搜索无副作用。
     - 子智能体用非流式 LLM 调用（无需实时流式展示），多轮 until 模型给出最终结论。
+    - 单条工具执行带超时（TOOL_EXEC_TIMEOUT）：工作区过大 / 目录扫描卡住时跳过该工具，
+      避免整轮搜索在前端一直显示"执行中"不返回。
     - 独立于主 agent_reply 循环：由 _execute_tool 在 worker 线程中同步调用，
       内部用 asyncio.run 起一个独立事件循环执行 LLM 往返。
     - 模型/接口来自 SMART_SEARCH_CTX（agent_runtime 在每次 agent_reply 时注入当前
@@ -37,12 +43,19 @@ MAX_ROUNDS = 8
 TOOL_RESULT_MAX = 8000
 # 累积工具结果上限（字符）：超过后提示模型尽快收尾，避免上下文爆炸
 TOTAL_RESULT_MAX = 32000
+# 单条只读工具执行超时（秒）：工作区过大 / 目录扫描卡住时跳过该工具，避免整轮搜索挂死
+TOOL_EXEC_TIMEOUT = 30
+# 单轮模型调用超时（秒）：网关停滞 / 无响应时兜底返回错误，不让前端一直停在"执行中"
+LLM_ROUND_TIMEOUT = 150
 
 # 允许子智能体使用的命令（只读搜索/读取类）
 SEARCH_COMMANDS = ["file.search", "file.find", "workspace.search", "file.read", "file.structure"]
 
 _SYSTEM_PROMPT = (
     "你是「智能搜索」子智能体，专职在项目工作区内定位与任务相关的文件并提炼信息。\n\n"
+    "能力边界（务必遵守）：你**只能检索本地项目工作区内的文件**，不具备联网 / 互联网搜索能力；"
+    "不要尝试查找网页、下载链接、公开素材库、在线教程等网络资源。若任务本身是找网络资源，"
+    "直接在最终结论中说明：本工具仅能检索本地工作区，未在本地发现相关内容，不要编造链接或素材。\n\n"
     "工作流程（严格遵守）：\n"
     "1. 先用 file.search / file.find / workspace.search 等搜索工具，围绕任务提示词中的关键词、"
     "文件名、函数名、概念定位「相关文件」；\n"
@@ -64,10 +77,12 @@ SMART_SEARCH_TOOL = {
     "function": {
         "name": "agent.smart_search",
         "description": (
-            "智能搜索：派生一个专职「搜索子智能体」，围绕给定的搜索任务提示词在项目工作区内"
-            "自动完成「搜索相关文件 → 读取内容 → 判断信息是否充足（不足则继续搜索）→ 简洁总结」"
-            "的多轮检索，用于复杂项目改动前的上下文调研。返回相关文件的路径与关键内容概括；"
-            "若工作区内无相关内容则返回「未找到」反馈。"
+            "智能搜索：派生一个专职「搜索子智能体」，仅在项目工作区的**本地文件**中自动完成"
+            "「搜索相关文件 → 读取内容 → 判断信息是否充足（不足则继续搜索）→ 简洁总结」的多轮检索，"
+            "用于复杂项目改动前的本地代码 / 文档调研。返回相关文件的路径与关键内容概括；"
+            "若工作区内无相关内容则返回「未找到」反馈。\n"
+            "边界：本工具**不能联网、无法访问互联网资源**，不提供下载链接、公开素材库或网页教程；"
+            "需要联网调研时请改用具备联网能力的工具（如 http_request 插件）。"
         ),
         "parameters": {
             "type": "object",
@@ -75,8 +90,9 @@ SMART_SEARCH_TOOL = {
                 "task": {
                     "type": "string",
                     "description": (
-                        "搜索任务提示词：说明本次要搜索 / 调研什么、为什么。"
+                        "本地检索任务提示词：说明本次要在工作区内检索什么文件 / 代码 / 资料、为什么。"
                         "例如：「我要把画布缩放的 transform 改成 zoom，请找出现有缩放实现涉及的所有文件与关键函数」。"
+                        "不要把查找网页、下载链接、公开素材库等网络资源的需求交给本工具。"
                     ),
                 }
             },
@@ -117,6 +133,19 @@ async def _run_async(task: str, interface: dict, model: str, max_rounds: int = M
     # 延迟导入，避免与 commands 模块的循环依赖（commands 顶层 import 本模块的 schema 与入口）
     from core.commands import filter_tools, run_command
 
+    async def _run_tool_timed(name: str, args: dict) -> dict:
+        """带超时的只读工具执行：扫描卡住时跳过该工具并回灌错误，避免整轮搜索挂死。"""
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(run_command, name, **(args or {})),
+                timeout=TOOL_EXEC_TIMEOUT,
+            )
+        except asyncio.TimeoutError:
+            return {"error": f"工具 {name} 执行超时（超过 {TOOL_EXEC_TIMEOUT}s 仍未返回），已跳过；"
+                             "请更换关键词或缩小搜索范围后重试"}
+        except Exception as e:  # noqa: BLE001
+            return {"error": f"工具 {name} 执行失败：{e}"}
+
     tools = filter_tools(SEARCH_COMMANDS, [], {}, skills=[])
     name_map = _make_name_map(tools)
 
@@ -129,7 +158,9 @@ async def _run_async(task: str, interface: dict, model: str, max_rounds: int = M
     for round_no in range(max_rounds):
         assistant = None
         err = None
-        try:
+
+        async def _consume_chat():
+            nonlocal assistant, err
             async for kind, payload in _chat(
                 interface, model, messages, stream=False, tools=tools, tool_choice="auto"
             ):
@@ -137,6 +168,12 @@ async def _run_async(task: str, interface: dict, model: str, max_rounds: int = M
                     assistant = payload
                 elif kind == "error":
                     err = payload
+
+        try:
+            await asyncio.wait_for(_consume_chat(), timeout=LLM_ROUND_TIMEOUT)
+        except asyncio.TimeoutError:
+            _logger.warning("智能搜索模型调用超时：%ss 未响应", LLM_ROUND_TIMEOUT)
+            return {"ok": False, "error": f"搜索子智能体模型调用超时（超过 {LLM_ROUND_TIMEOUT}s 未响应），请稍后重试"}
         except Exception as e:  # 兜底：模型/传输层异常
             _logger.warning("智能搜索 LLM 调用异常：%s: %s", type(e).__name__, e)
             return {"ok": False, "error": f"搜索子智能体调用失败：{type(e).__name__}: {e}"}
@@ -170,11 +207,10 @@ async def _run_async(task: str, interface: dict, model: str, max_rounds: int = M
                 args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
             except Exception:
                 args = {}
+            if not isinstance(args, dict):
+                args = {}
             if name in SEARCH_COMMANDS:
-                try:
-                    result = run_command(name, **(args or {}))
-                except Exception as e:
-                    result = {"error": f"工具 {name} 执行失败：{e}"}
+                result = await _run_tool_timed(name, args)
             else:
                 result = {"error": f"不允许的工具：{name}（智能搜索仅允许搜索 / 读取类命令）"}
             rtext = _result_to_text(result)
@@ -196,7 +232,7 @@ def run_smart_search(task: str) -> dict:
 
     模型/接口优先取 SMART_SEARCH_CTX（当前智能体的选定值），否则回退默认模型接口。
     """
-    from core.store import load
+    from core.model_interfaces import resolve_interface, resolve_model
 
     task = (task or "").strip()
     if not task:
@@ -209,10 +245,10 @@ def run_smart_search(task: str) -> dict:
         interface = ctx.get("interface")
         model = ctx.get("model")
     if not interface:
-        interface = (load("model_interfaces") or [{}])[0]
+        interface = resolve_interface()
     if not interface:
         return {"ok": False, "error": "未配置模型接口，无法启动智能搜索"}
-    model = model or interface.get("default_model") or "gpt-4o-mini"
+    model = resolve_model(interface, model)
 
     try:
         return asyncio.run(_run_async(task, interface, model))

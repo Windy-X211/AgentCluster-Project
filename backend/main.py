@@ -20,7 +20,7 @@ from starlette.datastructures import Headers, MutableHeaders
 from contextlib import asynccontextmanager
 
 from core.store import init_store, load, upsert, get_store_paths, open_folder, pick_folder, set_root, migrate_to, ROOT, delete_data_dir
-from api import agents, agent_groups, canvases, conversations, models, settings, commands, rules, param_presets, plugins_debug, asr, backgrounds, extensions, market, permissions
+from api import agents, agent_groups, canvases, conversations, models, settings, commands, rules, param_presets, plugins_debug, asr, backgrounds, extensions, market, permissions, workflows
 
 from datetime import datetime
 
@@ -327,6 +327,7 @@ ROUTES = [
     ("backgrounds", backgrounds.router),
     ("extensions", extensions.router),
     ("market", market.router),
+    ("workflows", workflows.router),
 ]
 for name, r in ROUTES:
     app.include_router(r, prefix=f"/api/{name}", tags=[name])

@@ -58,10 +58,10 @@ tool.py：标准 run(**kwargs) 返回 dict。
 
 对外 API（保持不变，agent_runtime 和 commands.py 无感知）：
   list_plugins() → dict[name] = {label, description, params, ...}
-  run_plugin(name, **kwargs) → result dict
+  run_plugin(tool_name, **kwargs) → result dict（首参故意不叫 name，避开插件参数 name 冲突）
   build_plugin_tool(name) → OpenAI function-calling schema（commands.py 调用）
 """
-import importlib.util, sys, re, json, hashlib
+import importlib.util, sys, re, json, hashlib, os
 from pathlib import Path
 from typing import Any
 import contextvars
@@ -565,10 +565,39 @@ def list_plugins() -> dict:
             for k, v in PLUGIN_REGISTRY.items()}
 
 
-def run_plugin(name: str, **kwargs: Any) -> Any:
+def _resolve_workspace(kwargs: dict, param_names: list[str]) -> None:
+    """插件声明了 workspace 参数、模型又没给时，补上会话工作区。
+
+    插件跑在后端进程里，`os.getcwd()` 是 backend 目录而不是用户看到的工作区；
+    如果让它按进程 cwd 兜底，同一工程的 create 和 read 会落到两个不同的
+    `.anyaudio/projects/` 下，表现为 "cannot read project xxx: no such project"。
+    这里与 core.commands 的路径约定保持一致：WORKDIR_CTX > settings.default_workdir。
+    """
+    if "workspace" not in param_names or kwargs.get("workspace"):
+        return
+    try:
+        from core.commands import WORKDIR_CTX, get_default_workdir
+
+        candidate = WORKDIR_CTX.get() or get_default_workdir()
+        if candidate and os.path.isdir(candidate):
+            kwargs["workspace"] = candidate
+    except Exception:
+        # 工作区解析失败不能拖垮工具调用：保持插件原有默认行为
+        pass
+
+
+def run_plugin(tool_name: str = "", **kwargs: Any) -> Any:
+    """执行插件。首个位置参数取名 tool_name 而不是 name。
+
+    插件参数里常有 name（例如 anyaudio_project 的工程名）。如果形参也叫 name，
+    调用 `run_plugin(name, **{"name": "..."})` 会报
+    "run_plugin() got multiple values for argument 'name'"，插件永远调不动。
+    """
+    name = tool_name or ""
     p = PLUGIN_REGISTRY.get(name) or PLUGIN_REGISTRY.get(name.replace("_", "-"))
     if not p:
         return {"error": f"unknown plugin: {name}"}
+    _resolve_workspace(kwargs, list(p.get("params") or []))
     try:
         return p["run"](**kwargs)
     except TypeError as e:

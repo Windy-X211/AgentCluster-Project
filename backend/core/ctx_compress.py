@@ -12,9 +12,11 @@
 """
 import json
 import logging
+import re
 from datetime import datetime
 
 from core.store import load, upsert, get_by
+from core.model_interfaces import resolve_interface, resolve_model
 from core.llm import chat_with_failover
 
 _logger = logging.getLogger("ctx_compress")
@@ -37,8 +39,22 @@ _SUMMARY_SYS = (
 # ==============================================================
 # token 估算
 # ==============================================================
+# 视觉内容（图片 data URL）的固定开销折算。
+# 图片内联成 base64 后字符数可达几十万~几 MB，但真正的上下文开销由分辨率与
+# detail 决定（detail=low 约 85~400 token，high 再多一倍多），与 base64 字符数
+# 无关。若按 ASCII 4 字符/token 全量计算，一张 300KB 截图会被估成约 10 万 token，
+# 直接把压缩线撑爆 → 压缩被提前误触发。
+_IMAGE_TOKENS_LOW = 400
+_IMAGE_TOKENS_HIGH = 1200
+_DATA_URL_RE = re.compile(r"data:[^,\s]{0,80};base64,[A-Za-z0-9+/=\-]+")
+
+
 def estimate_tokens(text) -> int:
-    """本地估算 token：CJK/全角 ≈ 1 token/字符，ASCII ≈ 1 token/4 字符。"""
+    """本地估算 token：CJK/全角 ≈ 1 token/字符，ASCII ≈ 1 token/4 字符。
+
+    内联 base64 data URL（截图 / 生图结果）不算文本 token，按视觉固定开销计，
+    避免几十万字符的 base64 把估算值放大几十倍。
+    """
     if not text:
         return 0
     if not isinstance(text, str):
@@ -46,16 +62,45 @@ def estimate_tokens(text) -> int:
             text = json.dumps(text, ensure_ascii=False)
         except Exception:
             text = str(text)
+    images = 0
+    if "base64," in text:
+        images = len(_DATA_URL_RE.findall(text))
+        if images:
+            text = _DATA_URL_RE.sub("[image]", text)
     n = len(text)
     ascii_n = len(text.encode("ascii", "ignore"))
-    return (n - ascii_n) + (ascii_n + 3) // 4
+    return (n - ascii_n) + (ascii_n + 3) // 4 + images * _IMAGE_TOKENS_LOW
+
+
+def _estimate_content_part(part) -> int:
+    """多模态 content 里单个 part 的 token 估算（图片只记视觉固定开销）。"""
+    if isinstance(part, dict):
+        ptype = part.get("type")
+        if ptype in ("image_url", "image", "input_image"):
+            url = part.get("image_url")
+            detail = url.get("detail") if isinstance(url, dict) else part.get("detail")
+            return _IMAGE_TOKENS_HIGH if str(detail or "") == "high" else _IMAGE_TOKENS_LOW
+        if ptype in ("data_url", "file"):
+            return _IMAGE_TOKENS_LOW
+        if ptype == "text":
+            return estimate_tokens(part.get("text"))
+        return estimate_tokens(part.get("url") or part)
+    return estimate_tokens(part)
 
 
 def estimate_message_tokens(m: dict) -> int:
-    """单条落库消息的估算 token（content + tool_calls + tool_call_id 开销）。"""
+    """单条落库消息的估算 token（content + tool_calls + tool_call_id 开销）。
+
+    content 为多模态数组（图片 followup）时逐 part 估算：图片按分辨率档位折算，
+    绝不把 base64 字符串当文本算。
+    """
     if not isinstance(m, dict):
         return 0
-    tokens = estimate_tokens(m.get("content"))
+    content = m.get("content")
+    if isinstance(content, list):
+        tokens = sum(_estimate_content_part(p) for p in content)
+    else:
+        tokens = estimate_tokens(content)
     tc = m.get("tool_calls")
     if tc:
         try:
@@ -207,27 +252,35 @@ def agent_view(conv: dict | None, agent_id, canvas: dict | None = None) -> list:
 # 上下文统计（对话区指示器数据源）
 # ==============================================================
 def assemble_context(conv: dict, agent: dict, canvas: dict | None):
-    """与 runtime _agent_reply_inner 一致的上下文组装（不含本轮用户输入），用于 token 估算。"""
-    from core.agent_runtime import _system_prompt, _agent_tools, _build_cluster_context, canvas_has_agent, canvas_scope
+    """与 runtime _agent_reply_inner 一致的上下文组装（不含本轮用户输入），用于 token 估算。
 
-    interface = get_by("model_interfaces", agent.get("interface_id")) or (load("model_interfaces") or [{}])[0]
-    model = agent.get("model") or interface.get("default_model") or "gpt-4o-mini"
+    关键：历史消息必须先走 _build_history_entries 过滤掉孤立 tool 结果、
+    截断超长 content，再估算 token——否则指示器会系统性高估，压缩线提前触发。
+    """
+    from core.agent_runtime import (_system_prompt, _agent_tools, _build_cluster_context,
+                                     _build_history_entries, canvas_has_agent, canvas_scope)
+
+    interface = resolve_interface(agent.get("interface_id"))
+    model = resolve_model(interface, agent.get("model"))
     mode = "linked" if (conv or {}).get("canvas_id") else "independent"
     _orig_canvas = canvas
     # 与 runtime 同规则：该智能体不在会话所绑画布的节点中 → 按独立对话估算，
-     # 不计入该画布的集群上下文 / 规章制度（否则指示器会高估、压缩线提前触发）
+    # 不计入该画布的集群上下文 / 规章制度（否则指示器会高估、压缩线提前触发）
     if mode == "linked" and canvas and not canvas_has_agent(canvas, agent.get("id")):
         canvas = canvas_scope(canvas, agent.get("id"))
         mode = "independent"
     tools = _agent_tools(agent)
     cluster_context = ""
+    speaker_names: dict[int, str] = {}
     if mode == "linked" and canvas:
-        cluster_context, _ = _build_cluster_context(canvas, agent)
+        cluster_context, speaker_names = _build_cluster_context(canvas, agent)
     system_prompt = _system_prompt(agent, tools, cluster_context,
                                    canvas.get("id") if canvas else None, canvas)
     tokens = estimate_tokens(system_prompt)
-    for m in agent_view(conv, agent.get("id"), _orig_canvas):
-        tokens += estimate_message_tokens(m)
+    # 走与 runtime 完全相同的历史处理链：孤立 tool 结果过滤 + 超长截断 + 发言者标注
+    for entry in _build_history_entries(agent_view(conv, agent.get("id"), _orig_canvas),
+                                        mode, speaker_names, agent.get("id")):
+        tokens += estimate_message_tokens(entry)
     return {"interface": interface, "model": model, "system_prompt": system_prompt, "tokens": tokens}
 
 
@@ -262,10 +315,14 @@ def _renderable(m) -> bool:
     return isinstance(m, dict) and m.get("role") in _RENDERABLE_ROLES
 
 
-async def maybe_compress(conv: dict, agent: dict, interface: dict, model: str, system_prompt: str, force: bool = False) -> dict | None:
+async def maybe_compress(conv: dict, agent: dict, interface: dict, model: str, system_prompt: str,
+                         force: bool = False, observed_total: int | None = None) -> dict | None:
     """组装 LLM 上下文前调用：达到压缩线则压缩该智能体的历史视图并落库，返回压缩信息。
 
     force=True（手动点击指示器）跳过压缩线判定，只要存在可压缩区间就压缩。
+    observed_total：调用方（运行时轮次开局）已经按「本轮真正发给 LLM 的上下文」
+    精确估算出的 token（含仅内存、尚未落库的瞬态消息）。传入时用它做压缩线判定
+    —— 既不必用 force 短路复核，也不会因为「落库视图比本地 messages 小」而误判。
     压缩语义（智能体级）：conv.messages（集群共享历史）不改写，压缩状态写入
     conv.agent_compactions[agent_id] = {summary_msg, split}：
     - 该智能体视图中被压缩的旧消息（含旧摘要）→ 一条新摘要消息（role=system +
@@ -299,7 +356,25 @@ async def maybe_compress(conv: dict, agent: dict, interface: dict, model: str, s
         view = ([old_summary] if old_summary else []) + list(msgs[old_split:])
         if not view:
             return None
-        total = estimate_tokens(system_prompt) + sum(estimate_message_tokens(m) for m in view)
+        # 压缩线判定的 token 估算：走与 runtime 完全相同的历史处理链
+        # （_build_history_entries 会过滤孤立 tool 结果、截断超长 content）
+        from core.agent_runtime import _build_history_entries, _build_cluster_context, canvas_has_agent, canvas_scope
+        _canvas = get_by("canvases", conv.get("canvas_id")) if conv.get("canvas_id") else None
+        _mode = "linked" if _canvas else "independent"
+        if _mode == "linked" and _canvas and not canvas_has_agent(_canvas, agent_id):
+            _canvas = canvas_scope(_canvas, agent_id)
+            _mode = "independent"
+        _speaker_names: dict[int, str] = {}
+        if _mode == "linked" and _canvas:
+            _, _speaker_names = _build_cluster_context(_canvas, agent)
+        filtered_view_entries = _build_history_entries(view, _mode, _speaker_names, agent_id)
+        computed_total = estimate_tokens(system_prompt) + sum(estimate_message_tokens(m) for m in filtered_view_entries)
+        # 压缩线判定口径：优先用调用方给的「本轮真实上下文」估算（含瞬态消息），
+        # 否则用过滤后落库视图重算。两种口径的估算函数完全一致，图片均按视觉开销折算。
+        if observed_total is not None and int(observed_total) > 0:
+            total = int(observed_total)
+        else:
+            total = computed_total
         if total <= limit and not force:
             return None
 

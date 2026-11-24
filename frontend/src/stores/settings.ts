@@ -95,11 +95,21 @@ export const useSettingsStore = defineStore('settings', {
       if (list.length === cur.length) return
       await this.update({ workspace_history: list })
     },
+    /** 当前「默认接口」id：设置页「设为默认」选中的接口；未设置或该接口已被删除
+     *  → 回退接口列表第 0 个（与后端 core/model_interfaces 的解析规则一致）。 */
+    defaultInterfaceId(list: any[]): number | null {
+      const raw = this.data.default_model_interface
+      const want = raw == null || raw === '' ? NaN : Number(raw)
+      if (Number.isFinite(want) && list.some((m: any) => Number(m.id) === want)) return want
+      return list.length ? Number(list[0].id) : null
+    },
     applyDefaults(target: any) {
       if (!target.commands?.length) target.commands = [...(this.data.default_commands || [])]
       if (!target.skills?.length) target.skills = [...(this.data.default_skills || [])]
       if (!target.plugins?.length) target.plugins = [...(this.data.default_plugins || [])]
-      if (!target.interface_id && this.data.default_model_interface) target.interface_id = this.data.default_model_interface
+      // interface_id 保持为空 = 跟随设置里的默认接口。不要在这里写死当时默认的 id，
+      // 否则设置页之后改默认，这个智能体仍会钉在旧接口上。
+      if (!target.interface_id) target.interface_id = null
       return target
     }
   }
