@@ -1,4 +1,4 @@
-"""Trae Work 式工作流模式：Plan / Spec / Goal 三种模式的工具、状态机与提示词。
+"""工作流模式：Plan / Spec / Goal 三种模式的工具、状态机与提示词。
 
 设计要点：
 - 智能体 agent.workflow_mode ∈ {"none","plan","spec","goal"}
@@ -197,7 +197,7 @@ def workflow_tools_for(mode: str) -> list:
 def workflow_preamble(mode: str, wf: dict) -> str:
     stage = wf.get("stage", "")
     lines = [
-        f"\n## 工作流模式（Trae Work 式）",
+        f"\n## 工作流模式",
         f"你当前运行在 `{mode}` 工作流模式，阶段：`{stage}`。",
     ]
     if mode == "plan":

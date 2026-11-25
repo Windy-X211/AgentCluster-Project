@@ -1474,7 +1474,7 @@ def _walk_search_files(root: Path, with_dirs: bool = False, prune_assets: bool =
             scanned += 1
 
 
-# 新增文件内容搜索命令（对齐 Trae Work 搜索工具：行号 / 上下文 / 封顶 / 跳过二进制与大文件）
+# 新增文件内容搜索命令（行号 / 上下文 / 封顶 / 跳过二进制与大文件）
 def cmd_file_search(pattern: str,
                     path: str = ".",
                     glob: str = "**/*",
@@ -1487,7 +1487,7 @@ def cmd_file_search(pattern: str,
                     max_file_size: int = _SEARCH_CONTENT_FILE_MAX) -> dict:
     """在指定目录递归搜索文件内容（正则/关键字），返回命中文件路径 + 行号 + 命中行文本。
 
-    改进点（对齐 Trae Work 搜索工具）：
+    改进点：
       - 预编译正则一次，不再每个文件重复编译；
       - 自动跳过二进制文件与大于 max_file_size 的文件；
       - 每个命中带行号；可选 context 行上下文（前后各 context 行）；
@@ -1580,7 +1580,7 @@ def cmd_file_find(pattern: str,
                   type: str = "any",
                   max_results: int = 100,
                   i: bool = True) -> dict:
-    """按文件/目录名查找路径（对齐 Trae Work 的 #File / #Folder）。
+    """按文件/目录名查找路径（对应 #File / #Folder 语法）。
 
     pattern 支持 glob 通配符（如 *.py）或纯子串（如 main → 自动包成 *main*）；
     type = file | dir | any；返回相对 root 的匹配路径列表，最多 max_results 条。
@@ -1629,7 +1629,7 @@ def cmd_workspace_search(query: str,
                          max_matches_per_file: int = 3,
                          max_file_size: int = _SEARCH_CONTENT_FILE_MAX,
                          i: bool = True) -> dict:
-    """工作区关键词检索（对齐 Trae Work 的 #Workspace）。
+    """工作区关键词检索（对应 #Workspace 语法）。
 
     无向量索引时使用轻量词频(TF)打分：把 query 分词，对每个文件统计关键词命中数，
     按得分降序返回 top-N 文件及其最佳匹配行（带行号），让智能体在工作区里
@@ -2033,7 +2033,7 @@ COMMAND_TOOLS = [
         "type": "function",
         "function": {
             "name": "file.search",
-            "description": "按正则/关键字递归搜索文件内容（对齐 Trae Work 搜索工具）。返回命中文件路径 + 行号 + 命中行文本，可选上下文行。自动跳过二进制与大文件，结果按 max_matches / max_files 双重封顶，不会撑爆上下文。适合先定位再 file.read / file.patch。",
+            "description": "按正则/关键字递归搜索文件内容。返回命中文件路径 + 行号 + 命中行文本，可选上下文行。自动跳过二进制与大文件，结果按 max_matches / max_files 双重封顶，不会撑爆上下文。适合先定位再 file.read / file.patch。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -2056,7 +2056,7 @@ COMMAND_TOOLS = [
         "type": "function",
         "function": {
             "name": "file.find",
-            "description": "按文件/目录名查找路径（对齐 Trae Work 的 #File / #Folder）。pattern 支持 glob 通配符（如 '*.py'）或纯子串（如 'main' 自动包成 *main*）。返回相对根目录的匹配路径列表，适合按文件名定位而非内容。",
+            "description": "按文件/目录名查找路径（对应 #File / #Folder 语法）。pattern 支持 glob 通配符（如 '*.py'）或纯子串（如 'main' 自动包成 *main*）。返回相对根目录的匹配路径列表，适合按文件名定位而非内容。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -2074,7 +2074,7 @@ COMMAND_TOOLS = [
         "type": "function",
         "function": {
             "name": "workspace.search",
-            "description": "工作区关键词检索（对齐 Trae Work 的 #Workspace）。用自然语言关键词在工作区定位最相关的代码/文档位置，基于轻量词频打分返回 top-N 文件及其最佳匹配行（带行号）。不确定具体文件、需要全局定位时使用。",
+            "description": "工作区关键词检索（对应 #Workspace 语法）。用自然语言关键词在工作区定位最相关的代码/文档位置，基于轻量词频打分返回 top-N 文件及其最佳匹配行（带行号）。不确定具体文件、需要全局定位时使用。",
             "parameters": {
                 "type": "object",
                 "properties": {

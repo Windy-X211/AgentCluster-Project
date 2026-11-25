@@ -1,6 +1,6 @@
 """统一的 LLM 调用 - 兼容 OpenAI 格式接口 + function calling"""
 import asyncio, httpx, json, logging, uuid
-from typing import AsyncGenerator
+from typing import Any, AsyncGenerator
 
 _logger = logging.getLogger("llm")
 
@@ -703,20 +703,41 @@ _BILLING_ERR_KEYS = (
 def _upstream_error_detail(status: int, body: str) -> str:
     """把上游非 2xx 响应体归一化为可读错误文案。
 
-    优先解析 OpenAI 风格的 `{"error": {"message": ..., "type": ..., "code": ...}}`；
+    兼容 OpenAI 风格 `{"error": {"message": ..., "type": ..., "code": ...}}`、
+    顶层 `message`/`detail`（FastAPI 风格 detail 可为字符串或 [{msg}] 列表）；
     识别 402 / 余额额度不足类业务错误，给出明确的充值/换接口指引，避免前端直接
     展示一整段原始 JSON。其他错误回退到上游 message，缺失再用原始响应体截断。
     """
     body = (body or "").strip()
     message, etype, code = "", "", ""
+
+    def _detail_text(detail: Any) -> str:
+        if isinstance(detail, str):
+            return detail.strip()
+        if isinstance(detail, list):
+            parts = []
+            for d in detail:
+                if isinstance(d, dict):
+                    parts.append(str(d.get("msg") or d.get("message") or ""))
+                elif d is not None:
+                    parts.append(str(d))
+            return "；".join(p for p in parts if p).strip()
+        if isinstance(detail, dict):
+            return str(detail.get("msg") or detail.get("message") or "").strip()
+        return ""
+
     try:
         data = json.loads(body)
-        err = data.get("error") if isinstance(data, dict) else None
-        if not isinstance(err, dict):
-            err = data if isinstance(data, dict) else {}
-        message = str(err.get("message") or "").strip()
-        etype = str(err.get("type") or "").strip()
-        code = str(err.get("code") or "").strip()
+        if isinstance(data, dict):
+            err = data.get("error")
+            if isinstance(err, dict):
+                message = str(err.get("message") or "").strip()
+                etype = str(err.get("type") or "").strip()
+                code = str(err.get("code") or "").strip()
+            elif isinstance(err, str) and err.strip():
+                message = err.strip()
+            if not message:
+                message = _detail_text(data.get("detail")) or str(data.get("message") or "").strip()
     except Exception:
         message = body[:300]
     hay = " ".join((etype, code, message)).lower()
