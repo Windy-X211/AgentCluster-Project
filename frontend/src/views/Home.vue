@@ -25,10 +25,24 @@ const layout = useLayoutStore()
 //   - 会话记录折叠：2 列，对话区弹性占满原画布区
 //   - 会话记录展开：3 列（left | 250px 浮层留位 | 对话区 1fr），浮层紧贴对话区左缘，
 //     与画布打开时的浮层覆盖逻辑一致（250 = 浮层 240 + 10 间隙，RightPanel convFloatStyle 同步推算）
-// 打开画布自动恢复原 4 列 + rightWidth
+// 画布关闭但工作区浮窗显示时：它停靠在 left 与 right 之间的 center 列（宽 min(380px, 40vw)），
+// 成为不可拖动的固定面板；打开画布自动恢复原 4 列 + rightWidth，浮窗回到浮动态
+const WS_DOCK_W = 'min(380px, 40vw)'
 const gridStyle = computed(() => {
   const left = `${layout.agentsCollapsed ? 36 : 240}px`
   if (!canvases.current) {
+    if (layout.wsVisible) {
+      if (!layout.convsCollapsed) {
+        return {
+          gridTemplateColumns: `${left} ${WS_DOCK_W} 250px minmax(0, 1fr)`,
+          gridTemplateAreas: '"topbar topbar topbar topbar" "left center convgutter right"',
+        }
+      }
+      return {
+        gridTemplateColumns: `${left} ${WS_DOCK_W} minmax(0, 1fr)`,
+        gridTemplateAreas: '"topbar topbar topbar" "left center right"',
+      }
+    }
     if (!layout.convsCollapsed) {
       return {
         gridTemplateColumns: `${left} 250px minmax(0, 1fr)`,
@@ -121,7 +135,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onGlobalKey))
   <div class="app-root" :class="{ 'left-collapsed': layout.agentsCollapsed, immersive: layout.immersive }" :style="gridStyle" @dblclick="onRootDblClick">
     <TopBar class="topbar glass" />
     <AgentList class="left glass" :collapsed="layout.agentsCollapsed" @toggle="layout.agentsCollapsed = !layout.agentsCollapsed" />
-    <MainView v-if="canvases.current" class="center" />
+    <!-- MainView 常驻挂载（v-show 而非 v-if）：工作区浮窗寄居在它内部；画布关闭但浮窗显示时，
+         它会占住 left 与 right 之间的 center 列，浮窗在列内停靠（不可拖动） -->
+    <MainView v-show="canvases.current || layout.wsVisible" class="center" />
     <div v-if="canvases.current" class="resize-handle" @mousedown="onHandleDown" title="拖动调整右侧面板宽度（双击复位）"></div>
     <RightPanel class="right" />
     <!-- 沉浸模式：细条顶栏 + 状态徽标 + 运行输出浮窗（独立于网格，悬浮在背景之上） -->

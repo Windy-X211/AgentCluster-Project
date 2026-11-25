@@ -154,10 +154,33 @@ export const useLayoutStore = defineStore('layout', {
     // 背景数据版本戳（仅内存）：设置页修改背景 manifest（如轮播间隔/变换方式）后 +1，
     // BackgroundLayer 监听它重新拉取列表，让改动无需切换背景即时生效
     bgStamp: 0,
+    // —— 工作区浮窗（全局单例，仅内存）——
+    // wsVisible：真实显隐态，MainView 持有并渲染，右侧对话区工作区下拉「显示」按钮只读它来切文案；
+    // wsShowSeq：打开请求信号，+1 触发 MainView 按 wsAnchorX/Y 定位后显示（避免在按钮侧重复定位逻辑）
+    wsVisible: false,
+    wsShowSeq: 0,
+    wsAnchorX: 0,
+    wsAnchorY: 0,
+    // 最近一次激活过的画布 id（仅内存）：画布关闭后工作区停靠态仍以它的工作区为准，
+    // 右侧「工作区」下拉在该画布下改目录时也同步到它（见 RightPanel.selectWorkdir）
+    wsCanvasId: null as number | null,
   }),
   actions: {
     bumpBgStamp() {
       this.bgStamp++
+    },
+    // 请求显示工作区浮窗：记录期望弹出位置（视口坐标；不传则置 0，由 MainView 落到原画布区域）
+    requestShowWorkspace(x?: number, y?: number) {
+      this.wsAnchorX = typeof x === 'number' && isFinite(x) ? Math.round(x) : 0
+      this.wsAnchorY = typeof y === 'number' && isFinite(y) ? Math.round(y) : 0
+      this.wsShowSeq++
+    },
+    hideWorkspace() {
+      this.wsVisible = false
+    },
+    // 记录最近激活的画布（画布关闭时不传，保留原值）
+    setWsCanvas(id: number | null) {
+      this.wsCanvasId = id
     },
     setRightWidth(v: number) {
       const n = Math.max(RIGHT_MIN, Math.round(v))

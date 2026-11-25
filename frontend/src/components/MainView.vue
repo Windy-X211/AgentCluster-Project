@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
-import { useCanvasStore } from '@/stores'
+import { ref, computed, watch, onBeforeUnmount } from 'vue'
+import { useCanvasStore, useLayoutStore, useConvStore } from '@/stores'
 import CanvasBoard from './CanvasBoard.vue'
 import WorkspaceOverlay from './WorkspaceOverlay.vue'
 
 const canvases = useCanvasStore()
+const layout = useLayoutStore()
+const convs = useConvStore()
 
 // ========================================================
 // 全局唯一的工作区浮窗状态（跨画布统一）
@@ -60,12 +62,38 @@ const currentWorkdir = ref<string | null>(null)
 const currentCanvasId = ref<number | null>(null)
 const currentScale = ref(1)
 
+// 停靠态（画布关闭）后端工作区仍以某个画布为准：优先当前打开的画布，否则沿用最近激活画布
+// （画布节点/工作区都在 canvases.list 里，画布关闭后依然可读）。
+const dockCanvas = computed<any>(() => {
+  if (canvases.current) return canvases.current
+  const list = canvases.list as any[]
+  // 画布关闭时按优先级选停靠画布：当前会话绑定的画布 → 最近激活的画布
+  const convId = (convs.currentData() as any)?.canvas_id ?? null
+  if (convId != null) {
+    const c = list.find((x: any) => x.id === convId)
+    if (c) return c
+  }
+  const id = layout.wsCanvasId
+  return id == null ? null : (list.find((c: any) => c.id === id) || null)
+})
+/** 传给 WorkspaceOverlay 的画布 id：画布打开用当前画布 id，停靠态用停靠画布 id */
+const wsCanvasId = computed<number | null>(() => {
+  const c = dockCanvas.value
+  return c ? (Number(c.id) || null) : null
+})
+
 // CanvasBoard 组件引用（用于拿 viewportRef / computeNodeBbox）
 const canvasBoardRef = ref<InstanceType<typeof CanvasBoard> | null>(null)
 const viewportEl = ref<HTMLElement | null>(null)
 
-// —— 浮窗可见（钉住或解锁打开都显示） ——
-const wsVisible = ref(false)
+// —— 浮窗可见（钉住或解锁打开都显示）——
+// 真实显隐态放 layout store：右侧对话区工作区下拉的同名「显示/隐藏」按钮要读它展示按钮态，
+// MainView 仍是唯一渲染方，模板与开关逻辑都通过这个可写 computed 收口。
+const wsVisible = computed({
+  get: () => layout.wsVisible,
+  set: (v: boolean) => { layout.wsVisible = !!v },
+})
+onBeforeUnmount(() => { layout.wsVisible = false })
 
 // —— CanvasBoard 事件处理 ——
 function onCanvasBbox(bbox: Bbox) { currentBbox.value = bbox }
@@ -75,17 +103,28 @@ function onCanvasActivate(payload: {
   currentCanvasId.value = payload.id
   currentWorkdir.value = payload.workdir
   currentScale.value = payload.scale
+  layout.setWsCanvas(payload.id)
   if (payload.nodeBbox) currentBbox.value = payload.nodeBbox
   // 刷新 viewport DOM 引用（钉住模式 Teleport 目标）
   viewportEl.value = (canvasBoardRef.value as any)?.viewportRef ?? null
 }
+// 画布工作区路径变化（画布内保存设置 / 右侧「工作区」下拉同步）→ 立刻同步给工作区浮窗。
+// 此前只在 canvas-activate（切画布/挂载）时取 workdir，导致改完工作区再打开浮窗仍是旧目录。
+// 画布关闭后改看停靠画布（同一画布在 list 里的 workdir 仍会被 applyCanvasWorkdirLocal 更新）。
+watch(() => {
+  const c = dockCanvas.value
+  return c ? (((c.workdir || '').trim()) || null) : null
+}, (wd) => {
+  currentWorkdir.value = wd
+}, { immediate: true })
 function onOpenWorkspace(pos: { clientX: number; clientY: number }) {
   if (wsVisible.value) {
-    // 已经显示：切换钉住/解锁状态
+    // 已经显示：再点一次即隐藏（再次打开时强制回到浮动，见下方 else 分支）
     wsVisible.value = false
   } else {
     // 首次打开：以鼠标位置为中心
     // 只记录期望位置；越界钳制交由 WorkspaceOverlay 按面板实际高度处理（允许落到底部）
+    wsGlobal.value.pinned = false   // 任何方式打开都强制回到浮动（不继承上次的钉住态）
     const halfW = 180
     wsGlobal.value.floatX = Math.max(8, Math.min(pos.clientX - halfW, window.innerWidth - 360 - 8))
     wsGlobal.value.floatY = Math.max(8, pos.clientY - 24)
@@ -93,6 +132,50 @@ function onOpenWorkspace(pos: { clientX: number; clientY: number }) {
   }
 }
 function onCloseWorkspace() { wsVisible.value = false }
+/** 无画布时工作区浮窗的落点：原画布区域左上角（左栏右侧 + 顶栏下方，含布局 10px 间隙） */
+function canvasAreaAnchor() {
+  const leftEl = document.querySelector('.app-root > .left') as HTMLElement | null
+  const topEl = document.querySelector('.app-root > .topbar') as HTMLElement | null
+  const lr = leftEl?.getBoundingClientRect()
+  const tr = topEl?.getBoundingClientRect()
+  return {
+    x: (lr?.right ?? (layout.agentsCollapsed ? 36 : 240) + 10) + 20,
+    y: (tr?.bottom ?? 58) + 20,
+  }
+}
+/** 定位并显示浮窗（所有「打开」入口共用）：先取消钉住，再按锚点落位
+ *  锚点缺省时落到原画布区域（画布未打开的情况） */
+function showWorkspaceAt(clientX?: number, clientY?: number) {
+  const halfW = 180
+  if (typeof clientX === 'number' && typeof clientY === 'number') {
+    wsGlobal.value.floatX = Math.max(8, Math.min(clientX - halfW, window.innerWidth - 360 - 8))
+    wsGlobal.value.floatY = Math.max(8, clientY - 24)
+  } else {
+    const a = canvasAreaAnchor()
+    wsGlobal.value.floatX = a.x
+    wsGlobal.value.floatY = a.y
+  }
+  wsGlobal.value.pinned = false
+  wsVisible.value = true
+}
+// 右侧对话区工作区下拉「显示」按钮：只请求打开（隐藏走 hideWorkspace，不再走这里）
+watch(() => layout.wsShowSeq, () => {
+  if (wsVisible.value) return
+  const hasAnchor = layout.wsAnchorX > 0 && layout.wsAnchorY > 0
+  showWorkspaceAt(hasAnchor ? layout.wsAnchorX : undefined, hasAnchor ? layout.wsAnchorY : undefined)
+})
+// 画布关闭：钉住态嵌在旧 viewport DOM 里（随 CanvasBoard 一起销毁）会直接看不见，
+// 必须退回浮动并落到原画布区域；画布再打开时继续以浮动窗显示
+watch(() => canvases.current?.id ?? null, (id) => {
+  if (id != null) return
+  viewportEl.value = null
+  wsGlobal.value.pinned = false
+  if (wsVisible.value) {
+    const a = canvasAreaAnchor()
+    wsGlobal.value.floatX = a.x
+    wsGlobal.value.floatY = a.y
+  }
+})
 function onSetupWorkdir() {
   // WorkspaceOverlay 的"去设置"按钮 → 递增信号 → CanvasBoard 监听后弹出对话框
   setupWdSignal.value++
@@ -125,7 +208,8 @@ const setupWdSignal = ref(0)
                  @canvas-activate="onCanvasActivate"
                  @open-workspace="onOpenWorkspace"
                  @close-workspace="onCloseWorkspace" />
-    <div v-else class="empty-center glass">
+    <!-- 画布关闭但工作区浮窗停靠在本列时，不显示“画布已关闭”占位 -->
+    <div v-else-if="!wsVisible" class="empty-center glass">
       <div style="font-size: calc(24px * var(--font-scale)); margin-bottom:8px"><AppIcon name="palette" /></div>
       <template v-if="canvases.list.length">
         <div style="font-size: calc(15px * var(--font-scale)); margin-bottom:8px">画布已关闭</div>
@@ -137,10 +221,13 @@ const setupWdSignal = ref(0)
       </template>
     </div>
 
-    <!-- 🗂 全局唯一的工作区浮窗（跨画布单例，解锁时 body 下 fixed，钉住时 viewport 内 absolute） -->
+    <!-- 🗂 全局唯一的工作区浮窗（跨画布单例）：画布打开时浮动/可钉住，画布关闭时停靠在
+         center 列内（docked，不可拖动） -->
     <WorkspaceOverlay v-if="wsVisible"
                       :visible="wsVisible"
-                      :canvas-id="currentCanvasId"
+                      :canvas-id="wsCanvasId"
+                      :canvas-open="!!canvases.current"
+                      :docked="!canvases.current"
                       :workdir="currentWorkdir"
                       :pinned="wsGlobal.pinned"
                       :edge="wsGlobal.edge"

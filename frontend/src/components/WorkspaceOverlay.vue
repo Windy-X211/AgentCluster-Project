@@ -1,10 +1,11 @@
 <template>
-  <!-- 钉住时嵌入画布视口 DOM（随 transform 自动跟随平移/缩放）；未钉住时浮动（body 下 fixed） -->
-  <Teleport :to="teleportTarget">
+  <!-- 钉住时嵌入画布视口 DOM（随 transform 自动跟随平移/缩放）；停止钉住时浮动（body 下 fixed）；
+       停靠态（画布关闭）不 Teleport，直接渲染在宿主 center 列内 -->
+  <Teleport :to="teleportTarget" :disabled="docked">
     <!-- 工作区面板（可拖动） -->
     <!-- dblclick.stop：钉住时本面板被 Teleport 进画布 viewport，双击不能冒到 .canvas-board
          （否则会被当成"双击画布空白区"触发聚焦模式，导致画布区域扩大） -->
-    <div class="ws-panel glass" :style="panelStyle" :class="{ embedded: pinned }" ref="panelEl"
+    <div class="ws-panel glass" :style="panelStyle" :class="{ embedded: pinned, docked }" ref="panelEl"
          @contextmenu.stop.prevent @mousedown.stop @wheel.stop @dblclick.stop>
       <div class="ws-head" @mousedown="startDrag" @wheel.stop.prevent="onHeadWheel">
         <span class="ws-ico"><AppIcon name="folder" /></span>
@@ -14,18 +15,24 @@
         </div>
         <div class="ws-head-actions">
           <button class="ws-btn pin" :class="{ active: pinned }"
-                  @click.stop="onPinToggle" :title="pinned ? '取消钉住，恢复浮动' : '钉住到画布（随画布移动/缩放）'"><AppIcon name="pin" /></button>
+                  :disabled="!canvasId || !viewportEl"
+                  :title="(!canvasId || !viewportEl) ? '打开画布后可钉住到画布' : (pinned ? '取消钉住，恢复浮动' : '钉住到画布（随画布移动/缩放）')"
+                  @click.stop="onPinToggle"><AppIcon name="pin" /></button>
           <button class="ws-btn" @click.stop="refresh" :disabled="loading" title="刷新">⟳</button>
-          <button class="ws-btn trash" :class="{ active: trashOpen }" @click.stop="toggleTrash"
-                  :title="trashOpen ? '收起回收站' : '回收站（被删除的文件）'"><AppIcon name="trash-2" /></button>
+          <button class="ws-btn trash" :class="{ active: trashOpen }" :disabled="!canvasId" @click.stop="toggleTrash"
+                  :title="!canvasId ? '打开画布后可查看回收站' : (trashOpen ? '收起回收站' : '回收站（被删除的文件）')"><AppIcon name="trash-2" /></button>
           <button class="ws-btn" @click.stop="$emit('close')" title="关闭"><AppIcon name="x" /></button>
         </div>
       </div>
 
       <div class="ws-body" @contextmenu.prevent="showRootCtx">
-        <div v-if="!workdir" class="ws-empty">
-          <div>当前画布未设置工作区文件夹</div>
-          <button class="ws-btn purple" @click.stop="$emit('setup-workdir')">去设置</button>
+        <div v-if="!canvasId" class="ws-empty">
+          <div>当前没有打开的画布</div>
+          <div style="font-size: calc(11px * var(--font-scale)); opacity: .75">打开画布后，这里会显示该画布工作区的文件</div>
+        </div>
+        <div v-else-if="!workdir" class="ws-empty">
+          <div>{{ canvasOpen ? '当前画布未设置工作区文件夹' : '该画布未设置工作区文件夹' }}</div>
+          <button v-if="canvasOpen" class="ws-btn purple" @click.stop="$emit('setup-workdir')">去设置</button>
         </div>
         <div v-else-if="loading" class="ws-empty">加载中…</div>
         <div v-else-if="!rows.length" class="ws-empty">{{ errorMsg || '工作区为空' }}</div>
@@ -218,6 +225,10 @@ type EdgeState = { xMode: number; xOff: number; yMode: number; yOff: number }
 const props = defineProps<{
   visible: boolean
   canvasId: number | null
+  // 是否有画布处于打开状态（画布关闭后浮窗仍可显示上次的工作区，但「去设置」等画布操作不可用）
+  canvasOpen: boolean
+  // 停靠态（画布关闭时固定在 center 列内）：不 Teleport、不可拖动、铺满宿主列
+  docked: boolean
   workdir: string | null
   pinned: boolean
   // 钉住位置：最近相邻边对 + 位移（画布坐标，跨画布统一）
@@ -319,6 +330,21 @@ function clampFloat(x: number, y: number) {
 }
 
 const panelStyle = computed(() => {
+  if (props.docked) {
+    // 停靠态：撑满宿主 center 列（相对定位，不参与浮动坐标）。
+    // 不留外边距 → 顶边与左侧智能体列表、右侧对话区齐平（列间距由 Home 的 grid gap 提供）
+    return {
+      position: 'relative' as const,
+      left: '0px',
+      top: '0px',
+      width: 'auto',
+      height: 'auto',
+      margin: '0px',
+      flex: '1 1 auto',
+      minHeight: '0',
+      alignSelf: 'stretch',
+    }
+  }
   if (!props.pinned) {
     // 解锁浮动：body 下 fixed 屏幕像素
     const p = clampFloat(props.floatX, props.floatY)
@@ -372,6 +398,7 @@ function onHeadWheel(e: WheelEvent) {
 }
 
 function startDrag(e: MouseEvent) {
+  if (props.docked) return   // 停靠态固定占位列内，不可拖动
   if ((e.target as HTMLElement).closest('button')) return
   e.preventDefault()
   // 拖动面板时让回收站重新贴合面板右侧（清掉之前的独立拖拽偏移）
@@ -1285,6 +1312,13 @@ function peopleTitle(row: any) {
   box-shadow: 0 12px 40px rgba(var(--shadow-rgb), 0.5);
   overflow: hidden;
 }
+/* 停靠态（画布关闭）：铺满 center 列，取消浮动尺寸/阴影与拖动光标 */
+.ws-panel.docked {
+  max-height: none;
+  border-radius: 12px;
+  box-shadow: 0 8px 28px rgba(var(--shadow-rgb), 0.32);
+}
+.ws-panel.docked .ws-head { cursor: default; }
 /* 钉住嵌入 viewport（CSS zoom 布局级缩放）时禁用 backdrop-filter：
    zoom 已按真实字号光栅化文字，无旧 transform: scale 的纹理缓存发糊问题，
    禁用仅为避免钉住态与浮动态的视觉差异 */

@@ -635,10 +635,11 @@ function clampResizeEdges(d: string, newX: number, newY: number, newW: number, n
   nx = Math.max(pad, nx); ny = Math.max(pad, ny)
   return { x: nx, y: ny, w: nw, h: nh }
 }
-/** 获取画布区（center 列）的 boundingRect；找不到时降级为整个视口内缩 16px */
+/** 获取画布区（center 列）的 boundingRect；找不到时降级为整个视口内缩 16px
+ *  注：画布关闭而工作区停靠时，center 列展示的是工作区面板，不能当画布区用 → 需有打开的画布 */
 function getCanvasRect(): { x: number; y: number; w: number; h: number } {
   const center = document.querySelector('.app-root > .center') as HTMLElement | null
-  if (center) {
+  if (canvases.current && center && center.offsetWidth > 0 && center.offsetHeight > 0) {
     const r = center.getBoundingClientRect()
     const topOffset = 52
     return { x: r.left + 8, y: r.top + topOffset, w: Math.max(200, r.width - 16), h: Math.max(120, r.height - topOffset - 8) }
@@ -869,15 +870,37 @@ const lbImgTransform = computed(() =>
 
 // 对话列表浮层的 right 偏移量：
 // - 画布打开：跟随右侧面板宽度（rightWidth + 10 视口 padding），紧贴对话区左缘覆盖画布；
-// - 画布关闭 + 浮层展开：Home 布局为浮层留 250px 固定列（浮层 240 + 10 间隙），对话区 1fr 较宽，
-//   右偏移按视口宽度动态推算（视口宽 - 左列宽 - 250 留位 - 20 列 gap - 10 视口 padding）
+// - 画布关闭 + 浮层展开：Home 布局为浮层留 250px 固定列，浮层宽度也是 250，正好填满该列。
+//   画布关闭且工作区停靠在 center 列时，留位列整体右移了停靠列宽度，不能再用「视口宽 - 左列 - 280」
+//   硬算（会压到停靠的工作区上）。改为实测右侧面板左缘：浮层右缘贴它，左缘自然落在停靠列右侧一个列间距处。
 const winW = ref(window.innerWidth)
-const onWinResize = () => { winW.value = window.innerWidth }
+const onWinResize = () => { winW.value = window.innerWidth; measureRightPanel() }
+const rootEl = ref<HTMLElement | null>(null)
+const rightPanelLeft = ref(0)
+const rightPanelTop = ref(0)
+let rightPanelRO: ResizeObserver | null = null
+function measureRightPanel() {
+  const el = rootEl.value
+  if (!el) return
+  const r = el.getBoundingClientRect()
+  rightPanelLeft.value = r.left
+  rightPanelTop.value = r.top
+}
 const convFloatStyle = computed(() => {
-  if (canvases.current) return { right: `${layout.rightWidth + 10}px` }
+  const top = rightPanelTop.value
+  const base: Record<string, string> = top > 0
+    ? { top: `${Math.round(top)}px`, maxHeight: `calc(100vh - ${Math.round(top) + 10}px)` }
+    : {}
+  if (canvases.current) return { ...base, right: `${layout.rightWidth + 10}px` }
+  const w = winW.value
+  const left = rightPanelLeft.value
+  // 浮层宽 250 = 预留列宽；右缘离对话区 10px，左缘离智能体列表/工作区停靠面板也是 10px
+  if (left > 0 && w > 0) return { ...base, right: `${Math.max(0, Math.round(w - left + 10))}px` }
   const leftPx = layout.agentsCollapsed ? 36 : 240
-  return { right: `${Math.max(0, winW.value - leftPx - 280)}px` }
+  return { ...base, right: `${Math.max(0, w - leftPx - 280)}px` }
 })
+/** 画布打开时浮层紧贴对话区左缘（直角右缘，抽屉式）；画布关闭时四周留 10px 间距，改为整卡圆角 */
+const convFloatAttached = computed(() => !!canvases.current)
 
 // 对话列表右键菜单
 const selMode = ref(false)
@@ -1370,12 +1393,21 @@ async function selectWorkdir(path: string | null) {
   if (((c.workdir || '').trim() || null) !== path) {
     await convs.update(c.id, { workdir: path })
   }
-  if (agentInCanvas.value && canvas.value) {
-    const cvId = (canvas.value as any).id
-    try {
-      const res: any = await api.canvases.setWorkdir(cvId, path)
-      applyCanvasWorkdirLocal(cvId, res?.workdir ?? path)
-    } catch (e) { console.error('[RightPanel] 画布工作区同步失败:', e) }
+  // 同步到「工作区面板所绑的那张画布」（画布打开时就是当前画布，关闭时是停靠画布）：
+  // 选中智能体在该画布节点中 / 会话绑定该画布 / 面板正显示它，任一成立都按同一个工作区处理，
+  // 保证下拉框与浮窗/停靠面板永远是同一个目录。
+  const cv = wdSyncCanvas.value
+  if (cv) {
+    const nodes = (cv.nodes ?? []) as any[]
+    const agentIn = currentAgentId.value != null
+      && nodes.some((n: any) => Number(n.agent_id) === Number(currentAgentId.value))
+    const convBound = c.canvas_id != null && Number(c.canvas_id) === Number(cv.id)
+    if (agentIn || convBound || layout.wsVisible) {
+      try {
+        const res: any = await api.canvases.setWorkdir(cv.id, path)
+        applyCanvasWorkdirLocal(cv.id, res?.workdir ?? path)
+      } catch (e) { console.error('[RightPanel] 画布工作区同步失败:', e) }
+    }
   }
   if (path) {
     await settings.recordWorkspace(path)
@@ -1396,6 +1428,20 @@ async function browseWdDir() {
     alert('浏览失败：' + (e?.message || e))
   }
 }
+/** 显示/隐藏工作区浮窗：直接开关 MainView 里的全局单例浮窗（不依赖画布右键菜单）
+ *  隐藏走 hideWorkspace 立即生效；显示只发打开请求（定位交给 MainView）
+ *  画布打开时锚在画布区域中心偏上；画布未打开时不给锚点，让 MainView 落到原画布区域 */
+function toggleWorkspaceOverlay() {
+  wdDdOpen.value = false
+  if (layout.wsVisible) { layout.hideWorkspace(); return }
+  const board = document.querySelector('.canvas-board') as HTMLElement | null
+  const br = board?.getBoundingClientRect()
+  const usable = !!br && br.width > 200 && br.height > 200
+  layout.requestShowWorkspace(
+    usable ? br!.left + br!.width / 2 : undefined,
+    usable ? br!.top + 60 : undefined,
+  )
+}
 // ============ 工作区下拉 end ============
 
 const conv = computed(() => convs.currentData())
@@ -1407,19 +1453,50 @@ const agentInCanvas = computed(() => {
   return !!(cv && currentAgentId.value != null
     && (cv.nodes ?? []).some((n: any) => Number(n.agent_id) === Number(currentAgentId.value)))
 })
-/** 画布工作区落到本地 store（防期间切画布串扰；与 CanvasBoard.saveWorkdir 同款更新方式） */
+/** 画布工作区落到本地 store（防期间切画布串扰；与 CanvasBoard.saveWorkdir 同款更新方式）。
+ *  画布可能已关闭（停靠态由右侧下拉改目录）：此时 current 为空，也要更新 list 里那一项，
+ *  否则 MainView 停靠面板读到的还是旧 workdir。 */
 function applyCanvasWorkdirLocal(cvId: number, wd: string | null) {
-  if (canvases.current?.id !== cvId) return
-  canvases.current = { ...(canvases.current as any), workdir: wd }
+  if (canvases.current?.id === cvId) {
+    canvases.current = { ...(canvases.current as any), workdir: wd }
+    const i = canvases.list.findIndex(x => x.id === cvId)
+    if (i >= 0) canvases.list[i] = canvases.current
+    return
+  }
   const i = canvases.list.findIndex(x => x.id === cvId)
-  if (i >= 0) canvases.list[i] = canvases.current
+  if (i >= 0) canvases.list[i] = { ...(canvases.list[i] as any), workdir: wd }
 }
-// 选中智能体在画布中：切智能体 / 切画布 / 切会话 / 画布工作区变化 → 会话工作区自动跟随画布值
-// （画布→会话方向；两边相等时不动作，与 CanvasBoard 的会话→画布 watch 不会形成回环）
+// 工作区下拉同步的目标画布：画布打开时是当前画布；画布关闭（停靠态）时是最近激活的画布，
+// 也就是工作区面板当前显示的那张画布
+const wdSyncCanvas = computed<any>(() => {
+  if (canvas.value) return canvas.value
+  const list = canvases.list as any[]
+  // 与 MainView 停靠画布同序：会话绑定的画布 → 最近激活的画布
+  const convId = (convs.currentData() as any)?.canvas_id ?? null
+  if (convId != null) {
+    const c = list.find((x: any) => x.id === convId)
+    if (c) return c
+  }
+  const id = layout.wsCanvasId
+  return id == null ? null : (list.find((c: any) => c.id === id) || null)
+})
+/** 工作区面板当前展示的目录（= 面板所绑画布的 workdir，与 WorkspaceOverlay 读的是同一份） */
+const panelWorkdir = computed<string | null>(() => {
+  const cv = wdSyncCanvas.value
+  return cv ? (((cv.workdir || '').trim()) || null) : null
+})
+/** 下拉框展示值：面板可见时以面板实际目录为准，保证「下拉框显示的」和「打开的工作区」是同一个路径 */
+const shownWorkdir = computed<string | null>(() => (
+  layout.wsVisible && panelWorkdir.value ? panelWorkdir.value : convWorkdir.value
+))
+// 选中智能体在画布中（或该会话就绑定这张画布）：切智能体 / 切画布 / 切会话 / 画布工作区变化
+// → 会话工作区自动跟随画布值（画布→会话方向；两边相等时不动作，与 CanvasBoard 的会话→画布 watch 不形成回环）
 watch([agentInCanvas, () => canvas.value?.id, () => (canvas.value as any)?.workdir, () => convs.current], () => {
   const cv = canvas.value
   const cur = convs.currentData() as any
-  if (!cv || !cur || !agentInCanvas.value) return
+  if (!cv || !cur) return
+  const convBound = cur.canvas_id != null && Number(cur.canvas_id) === Number(cv.id)
+  if (!agentInCanvas.value && !convBound) return
   const wd = ((cv.workdir || '')).trim() || null
   if (((cur.workdir || '').trim() || null) !== wd) void convs.update(cur.id, { workdir: wd })
 })
@@ -4196,6 +4273,13 @@ onMounted(() => {
   // 组件首次挂载（或 KeepAlive 未命中被重建）时恢复滚动位置
   console.log('[DBG] onMounted')
   nextTick(() => { restoreScrollPositions(); requestAnimationFrame(restoreScrollPositions) })
+  // 右侧面板左缘实测（对话记录浮层据此贴左侧 10px；停靠/折叠/拖宽改变列宽时 RO 会回调）
+  nextTick(measureRightPanel)
+  const el = rootEl.value
+  if (el && typeof ResizeObserver !== 'undefined') {
+    rightPanelRO = new ResizeObserver(() => measureRightPanel())
+    rightPanelRO.observe(el)
+  }
 })
 onActivated(() => {
   console.log('[DBG] onActivated, store.chatMsgScrollTop=', layout.chatMsgScrollTop)
@@ -4237,6 +4321,8 @@ onDeactivated(() => {
 })
 onBeforeUnmount(() => {
   onDividerUp()
+  rightPanelRO?.disconnect()
+  rightPanelRO = null
   // 清理附件预览 URL
   for (const a of attachments.value) { if (a.previewUrl) URL.revokeObjectURL(a.previewUrl) }
   unmountAllVizSlots()
@@ -4244,7 +4330,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="right-panel glass">
+  <div class="right-panel glass" ref="rootEl">
     <!-- 画布列表 -->
     <div class="canvases-pane" :class="{ 'has-height': !canvasesCollapsed }" :style="canvasesPaneStyle">
       <div class="section-title clickable" @click="canvasesCollapsed = !canvasesCollapsed" :title="canvasesCollapsed ? '展开画布列表' : '折叠画布列表'">
@@ -4327,7 +4413,7 @@ onBeforeUnmount(() => {
       </div>
       <!-- 对话列表：固定定位的浮层，覆盖在画布区域，不压缩对话区高度 -->
       <Teleport to="body">
-        <div v-if="isHomeRoute && !convsCollapsed" class="conv-float glass" :style="convFloatStyle" @click.stop>
+        <div v-if="isHomeRoute && !convsCollapsed" class="conv-float glass" :class="{ attached: convFloatAttached }" :style="convFloatStyle" @click.stop>
           <div class="conv-float-head">
             <span class="conv-title-text">对话记录</span>
             <span class="conv-count">{{ convs.list.length }}</span>
@@ -5083,22 +5169,22 @@ onBeforeUnmount(() => {
           <div class="wd-dd">
             <button type="button" class="agent-dd-trigger wd-dd-trigger" ref="wdTriggerEl"
                     :disabled="!conv"
-                    :title="convWorkdir ? '会话工作区：' + convWorkdir : '设置会话工作区（智能体文件生成目标；未设置时跟随画布/全局默认）'"
+                    :title="shownWorkdir ? '工作区：' + shownWorkdir + (layout.wsVisible ? '（当前打开的工作区面板）' : '') : '设置会话工作区（智能体文件生成目标；未设置时跟随画布/全局默认）'"
                     @click.stop="toggleWdDd">
               <span class="dd-icon"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg></span>
-              <span class="dd-name">{{ convWorkdir ? (wdBasename(convWorkdir) || convWorkdir) : '工作区' }}</span>
+              <span class="dd-name">{{ shownWorkdir ? (wdBasename(shownWorkdir) || shownWorkdir) : '工作区' }}</span>
               <span class="dd-chev" :class="{ open: wdDdOpen }">▾</span>
             </button>
             <Teleport to="body">
               <div v-if="wdDdOpen" class="agent-dd-pop wd-dd-pop" ref="wdPopEl" :style="wdPosStyle" @click.stop>
-                <div v-if="convWorkdir" class="wd-cur" :title="convWorkdir">当前：{{ convWorkdir }}</div>
-                <div class="wd-item" :class="{ active: !convWorkdir }" title="不设置会话级工作区；运行时回退画布工作区或全局默认"
+                <div v-if="shownWorkdir" class="wd-cur" :title="shownWorkdir">当前：{{ shownWorkdir }}</div>
+                <div class="wd-item" :class="{ active: !shownWorkdir }" title="不设置会话级工作区；运行时回退画布工作区或全局默认"
                      @click="selectWorkdir(null)">
                   <span class="dd-item-dot"></span>
                   <span class="wd-item-name">未设置（跟随画布/默认）</span>
                 </div>
                 <div class="wd-sub">记录过的工作区</div>
-                <div v-for="p in wdHistory" :key="p" class="wd-item" :class="{ active: convWorkdir === p }"
+                <div v-for="p in wdHistory" :key="p" class="wd-item" :class="{ active: shownWorkdir === p }"
                      :title="p" @click="selectWorkdir(p)">
                   <span class="dd-item-dot"></span>
                   <span class="wd-item-name">{{ wdBasename(p) || p }}</span>
@@ -5106,7 +5192,16 @@ onBeforeUnmount(() => {
                           @click.stop="removeWdRecord(p)"><AppIcon name="x" /></button>
                 </div>
                 <div v-if="!wdHistory.length" class="dd-empty">暂无记录，点下方「浏览…」添加</div>
-                <div class="wd-browse" @click="browseWdDir"><AppIcon name="folder-open" /> 浏览…</div>
+                <div class="wd-actions">
+                  <div class="wd-browse" @click="browseWdDir"><AppIcon name="folder-open" /> 浏览…</div>
+                  <!-- 显示按钮：一键开关工作区浮窗（小窗无浮窗宿主，仅主窗显示；画布未打开时落在原画布区域） -->
+                  <button v-if="isHomeRoute" type="button" class="wd-show" :class="{ on: layout.wsVisible }"
+                          :title="layout.wsVisible ? '隐藏工作区浮窗' : '显示工作区浮窗（画布未打开时显示在原画布区域）'"
+                          @click.stop="toggleWorkspaceOverlay">
+                    <AppIcon :name="layout.wsVisible ? 'eye-off' : 'eye'" />
+                    <span>{{ layout.wsVisible ? '隐藏' : '显示' }}</span>
+                  </button>
+                </div>
               </div>
             </Teleport>
           </div>
@@ -5266,7 +5361,9 @@ onBeforeUnmount(() => {
   position: fixed;
   top: 58px;
   right: 310px;
-  width: 240px;
+  /* 250 = Home 布局为浮层预留的整列宽（画布关闭时浮层正好填满该列，右侧紧贴对话区，
+     与左边的智能体列表/工作区停靠面板只隔一个 10px 列间距） */
+  width: 250px;
   max-height: calc(100vh - 68px);
   z-index: 40;
   display: flex;
@@ -5274,6 +5371,11 @@ onBeforeUnmount(() => {
   min-height: 0;
   overflow: hidden;
   border: 1px solid rgba(var(--surface-rgb), 0.1);
+  border-radius: 10px;
+  box-shadow: 0 8px 24px rgba(var(--shadow-rgb), 0.4);
+}
+/* 画布打开：抽屉式贴在对话区左缘（右边框去掉、右角直角） */
+.conv-float.attached {
   border-right: none;
   border-radius: 10px 0 0 10px;
   box-shadow: -8px 0 24px rgba(var(--shadow-rgb), 0.4);
@@ -5896,8 +5998,15 @@ onBeforeUnmount(() => {
 .wd-del { flex-shrink: 0; width: 18px; height: 18px; padding: 0; display: inline-flex; align-items: center; justify-content: center; background: transparent; border: 0; border-radius: 5px; color: rgba(var(--text-rgb), 0.62); font-size: calc(11px * var(--font-scale)); cursor: pointer; line-height: 1; opacity: .55; transition: background .15s, color .15s, opacity .15s;
   &:hover { opacity: 1; background: rgba(255,80,80,0.22); color: #ff9090; }
 }
-.wd-browse { padding: 7px 10px; margin-top: 2px; border-radius: 6px; font-size: calc(12px * var(--font-scale)); cursor: pointer; user-select: none; border-top: 1px solid rgba(var(--surface-rgb), 0.08); text-align: left; transition: background .15s;
+/* 底部操作行：浏览… + 工作区浮窗「显示/隐藏」按钮（同一行分列左右） */
+.wd-actions { display: flex; align-items: center; gap: 6px; margin-top: 2px; padding-top: 4px; border-top: 1px solid rgba(var(--surface-rgb), 0.08); }
+.wd-browse { flex: 1; min-width: 0; padding: 7px 10px; border-radius: 6px; font-size: calc(12px * var(--font-scale)); cursor: pointer; user-select: none; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: background .15s;
   &:hover { background: rgba(var(--accent-rgb), 0.18); }
+}
+.wd-show { flex-shrink: 0; display: inline-flex; align-items: center; gap: 4px; height: 28px; padding: 0 9px; border: 1px solid rgba(var(--accent-rgb), 0.3); border-radius: 6px; background: rgba(var(--accent-rgb), 0.12); color: rgba(var(--text-rgb), 0.92); font-family: inherit; font-size: calc(11.5px * var(--font-scale)); cursor: pointer; transition: background .15s, border-color .15s, opacity .15s;
+  &:hover:not(:disabled) { background: rgba(var(--accent-rgb), 0.24); border-color: rgba(var(--accent-rgb), 0.5); }
+  &.on { background: rgba(var(--accent-rgb), 0.3); border-color: rgba(var(--accent-rgb), 0.6); color: var(--accent-ink); }
+  &:disabled { opacity: .4; cursor: not-allowed; }
 }
 
 /* ============ 智能体分组下拉（一组一列） ============ */
@@ -6606,6 +6715,12 @@ html[data-theme="tech-white"] .bubble.markdown th { border-bottom-color: rgba(va
   max-height: 86vh;
   display: flex; flex-direction: column;
   overflow: hidden;
+  /* 去掉透出的灰色底色，跟随主题面板底色 */
+  background: var(--panel-bg);
+}
+/* 去掉说明文字横条的灰色填充 */
+.modal.file-ops-modal .modal-sub {
+  background: transparent;
 }
 .modal-header {
   display: flex; align-items: center; gap: 12px;
@@ -6628,6 +6743,12 @@ html[data-theme="tech-white"] .bubble.markdown th { border-bottom-color: rgba(va
   max-height: 86vh;
   display: flex; flex-direction: column;
   overflow: hidden;
+  /* 去掉透出的灰色底色，跟随主题面板底色 */
+  background: var(--panel-bg);
+}
+/* 去掉说明文字横条的灰色填充 */
+.modal.edit-msg-modal .modal-sub {
+  background: transparent;
 }
 .edit-msg-ta { min-height: 120px; resize: vertical; font-family: inherit; }
 .edit-msg-actions {
@@ -6653,12 +6774,12 @@ html[data-theme="tech-white"] .bubble.markdown th { border-bottom-color: rgba(va
 .op-row {
   display: flex; align-items: center; gap: 8px;
   padding: 6px 8px; border-radius: 8px;
-  background: rgba(var(--shadow-rgb), 0.18);
-  border: 1px solid rgba(var(--surface-rgb), 0.06);
+  background: transparent;
+  border: 1px solid rgba(var(--surface-rgb), 0.1);
   font-size: calc(12px * var(--font-scale));
   transition: background .15s;
 }
-.op-row:hover { background: rgba(var(--shadow-rgb), 0.2); }
+.op-row:hover { background: rgba(var(--surface-rgb), 0.08); }
 .op-row.restored { opacity: .55; }
 .op-row .op-cb { flex-shrink: 0; }
 .op-ico { font-size: calc(14px * var(--font-scale)); flex-shrink: 0; }
