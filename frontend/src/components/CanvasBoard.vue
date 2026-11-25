@@ -2195,11 +2195,19 @@ watch(runningOnThisCanvas, (running, wasRunning) => {
 // 串行/并行切换开关
 async function toggleExecMode() {
   if (!canvas.value) return
-  const curMode: ExecMode = (canvas.value.execution_mode as ExecMode) || 'parallel'
-  const next: ExecMode = curMode === 'parallel' ? 'serial' : 'parallel'
+  // 基准必须是「当前显示的」模式：运行中改的是待生效模式，不能拿已生效的旧模式再算一次
+  const applied: ExecMode = (canvas.value.execution_mode as ExecMode) || 'parallel'
+  const shown: ExecMode = displayExecMode.value
+  const next: ExecMode = shown === 'parallel' ? 'serial' : 'parallel'
 
   if (runningOnThisCanvas.value) {
     // 运行期间：只记录"待生效"的模式，UI 立即切换图标，真正的写入等到运行停止后
+    if (next === applied) {
+      // 再点一次回到已生效的模式 → 撤销待生效的切换，停止后不改动
+      pendingExecMode.value = null
+      showToast(`已恢复为「${applied === 'parallel' ? '并行' : '串行'}」模式`)
+      return
+    }
     pendingExecMode.value = next
     showToast(`已切换为「${next === 'parallel' ? '并行' : '串行'}」模式，画布停止运行后生效`)
     return
@@ -4750,7 +4758,7 @@ defineExpose({ viewportRef, computeNodeBbox })
           </button>
           <div class="exec-mode-toggle" @click.stop="toggleExecMode"
                :class="{ pending: !!pendingExecMode }"
-               :title="displayExecMode === 'parallel' ? '并行：发送后继续运行' : '串行：阻塞等待对方回信'">
+               :title="pendingExecMode ? `待生效：停止运行后切换为「${pendingExecMode === 'parallel' ? '并行' : '串行'}」，再次点击可恢复原模式` : (displayExecMode === 'parallel' ? '并行：发送后继续运行' : '串行：阻塞等待对方回信')">
             <span class="em-label" :class="{ active: displayExecMode !== 'parallel' }">串行</span>
             <label class="em-switch">
               <input type="checkbox" :checked="displayExecMode === 'parallel'" @click.stop />
