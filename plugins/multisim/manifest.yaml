@@ -1,0 +1,34 @@
+# multisim 插件 —— Multisim 电路仿真（连接 NI Multisim 绘制电路、运行仿真与分析）
+
+version: "1.4.1"
+type: "plugin"
+name: "multisim"
+label:
+  zh_Hans: "Multisim 电路仿真"
+  en_US: "Multisim Circuit Simulation"
+author: "q737843-source"
+description:
+  zh_Hans: |
+    连接本机 NI Multisim 14.x 进行电路仿真与测量。v1.3.1：修复会话 58 发现的三个
+    真实故障——① DC/AC 分析为异步完成，插件现在自动等待数据就绪再读取（此前立即
+    读必报"输出请求尚未完成采集"）；② 分析前自动停止运行中的仿真（此前报"仿真
+    已在运行"）；③ 停止仿真命令 30 秒专用超时（此前 Multisim 忙时命令管道阻塞
+    卡死 90 秒以上）。另：官方错误信息中的中文乱码（MSInterface 原生编码缺陷）
+    已自动还原为可读文本；打开电路/示例后窗口强制前置（修复"程序没打开"的观感）。
+    v1.3.0：新增 runAnalysis 复合分析、桥空闲自动释放、测量后波形定格、参数校验。① 连接后自动把
+    Multisim 窗口前置（此前实例窗口藏在后台，用户以为程序没打开）；② 内置 Multisim
+    官方 118 个示例电路（openSample 一步打开，电路自带仪器探针，全自动可测量）；
+    ③ measureOutput 一步完成「登记输出→运行仿真→读取波形」，消除时序坑。
+    能力：打开示例/自建 .ms14 电路、枚举元件、实时修改 RLC 元件值（自动停止运行中
+    的仿真）、波形测量（时间轴+数值+统计）、DC 工作点/AC 扫描/单频分析、电路图导出
+    PNG、网表与 BOM 报告、SPICE 网表模板生成。
+    已知边界（Multisim 官方自动化接口限制）：SPICE 网表需在界面导入（COM 导入存在
+    原生缺陷，已防护并给指引）；波形输出仅来自电路中的仪器/探针（官方示例大多自带）。
+  en_US: |
+    Connect to local NI Multisim 14.x for circuit building, interactive simulation and
+    analysis. Auto-launches Multisim when not running; everything is visible in the
+    Multisim UI and the user can intervene at any time. Powered by the official
+    MultisimInterface COM automation API.
+version_code: 1
+icon: "\u26A1"
+tags: ["multisim", "simulation", "circuit", "spice", "electronics", "ni"]

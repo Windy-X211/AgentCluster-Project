@@ -1,0 +1,204 @@
+identity:
+  name: "multisim"
+  author: "q737843-source"
+version: "1.4.1"
+
+description:
+  zh_Hans: |
+    Multisim 电路仿真：连接本机 NI Multisim 14.x，搭建电路、运行交互仿真与分析。
+    Multisim 未运行时自动启动，全程在 Multisim 界面实时可见、用户可随时插手。
+    首次连接依赖一次性系统设置（HKLM\\SOFTWARE\\Multisim 注册表键授权，setup 脚本已执行过）。
+    
+    典型用法：
+    - 打开原生界面（可视化摆放的第一步）：action=launchUI——断开 automation 管道后普通启动
+      Multisim，弹出用户平时看到的完整界面（菜单/工具栏/画布/元件库），窗口自动前置；
+      windowInfo 直通主界面窗口 hwnd（agent 桌面操作直接引用，不再搜索窗口）；
+      注意 launchUI 会关闭 automation 实例（COM 测量需重新 connect，两实例互斥切换）
+    - 连接状态：action=status（含安装/运行/连接/权限 shim 诊断）；
+      action=connect 启动 automation 引擎（无界面静默后台运行，仅用于仿真/测量计算）
+    - 【重要】用户想看到 Multisim 界面时必须调 action=launchUI（打开完整原生界面并前置），
+      而不是 connect——connect 是隐形的，桌面不会出现任何窗口
+    - 打开现成电路（推荐优先）：action=listSamples 列出 Multisim 官方 118 个示例电路；
+      action=openSample sample=power_supply 直接打开（自动复制到 outputs、窗口前置、返回元件与可测输出清单，
+      常用别名：power_supply 整流稳压/rectifier_regulator 二极管整流+线性稳压/lowpass_filter 低通/
+      noninverting_opamp 同相放大/colpitts_oscillator 振荡器等，电路含仪器探针可直接测量）
+    - 一步测量波形：action=measureOutput outputName=V(Probe2) seconds=0.5 sampleRate=2000
+      （自动完成 登记输出→运行仿真→读取，返回 times/values 及 min/max/last 值，消除 set→run→read 时序坑）
+    - 一步分析：action=runAnalysis（analysisType=auto 自动判断 DC 工作点或 AC 扫描，outputNames 缺省
+      自动取电路全部可测输出）——比手动 dcOperatingPoint/acSweep 更不易出错
+    - 生成电路：action=buildCircuit, template=voltage_divider, params="{\"r1\":20000}"（模板见 listTemplates；
+      也可 netlist=<SPICE 网表> 自定义）。生成 .cir 网表后需在 Multisim 界面 File→Open 导入并向导确认，
+      Ctrl+S 另存 .ms14，再 action=openCircuit 接管（返回值含 nextSteps 详细指引）
+    - 查看电路：action=circuitInfo（名称/文件/元件数/输出数/仿真状态）
+    - 元件操作：action=listComponents 列元件；action=getValue/setValue 读写 RLC 元件值（实时生效）；
+      action=listSections 看元件 section；action=replaceComponent 换型号
+    - 测量点：action=listOutputs 列出全部可测输出（V(节点号)=电压，I(元件名)=电流）；
+      action=listInputs 列信号输入
+    - 交互仿真：action=setOutputRequest outputName=V(2) 先登记测量 → action=runSimulation seconds=1
+      实时运行 → action=readOutput outputName=V(2) 读数据（示波器式时序数据）
+    - 仿真控制：action=stopSimulation / pauseSimulation / resumeSimulation / simulationState
+    - 分析：action=dcOperatingPoint outputNames=\"[\"V(2)\",\"I(V1)\"]\"（直流工作点，直接返回数值）；
+      action=acSweep startFrequency=1 stopFrequency=1e6 numPoints=100（频率响应）；
+      action=acSingleFrequency frequency=1k（单频 AC）
+    - 导出：action=exportImage imageFormat=png fileName=xx.png（电路图图片）；
+      action=reportNetlist / reportBom（网表/BOM，fileName 可存文件）
+    - 文件：action=newCircuit 新建空白电路；action=openCircuit filePath=xx.ms14；
+      action=saveCircuit filePath=xx.ms14（不传 filePath 则保存当前文件）
+    
+    注意：
+    - 输出通道仅来自电路中的仪器（示波器/万用表/探针）；listOutputs 为空说明电路无仪器——
+      需在 Multisim 界面放置（智能体可用桌面控制能力协助），放置后即可 readOutput 读波形
+    - 输出名为字符串或 JSON 数组字符串；交互仿真读数前必须先 setOutputRequest 登记该输出；
+      分析类（dcOperatingPoint/acSweep）会自动登记并读回
+    - acSweep 返回的数据为复数序列（实部/虚部交替），模即幅值
+    - SPICE 网表（.cir）不能经 openCircuit 打开（Multisim COM 接口原生缺陷，插件已拦截并给指引）；
+      正确流程：buildCircuit 生成 .cir → 界面导入 → 另存 .ms14 → openCircuit 接管
+    - .ms14/.ms13 可直接 openCircuit；RLC 元件值可 getValue/setValue 实时读写（界面同步刷新）
+    - 所有操作在真实 Multisim 窗口中可见，用户可同时手动操作
+  en_US: |
+    Multisim circuit simulation: connect to local NI Multisim 14.x, build circuits,
+    run interactive simulation and analyses via the official COM automation API.
+
+parameters:
+  - name: "action"
+    type: "string"
+    required: true
+    description: "操作类型"
+    enum: ["status", "windowInfo", "launchUI", "connect", "disconnect", "newCircuit", "openCircuit", "saveCircuit", "listSamples", "openSample", "circuitInfo", "listComponents", "listSections", "getValue", "setValue", "replaceComponent", "listOutputs", "listInputs", "setOutputRequest", "readOutput", "measureOutput", "runSimulation", "stopSimulation", "pauseSimulation", "resumeSimulation", "simulationState", "runAnalysis", "dcOperatingPoint", "acSweep", "acSingleFrequency", "exportImage", "reportNetlist", "reportBom", "listTemplates", "buildCircuit", "doCommandLine"]
+  - name: "filePath"
+    type: "string"
+    description: "文件路径：openCircuit 打开 .ms14/.cir；saveCircuit 另存路径"
+  - name: "template"
+    type: "string"
+    description: "buildCircuit 模板名：voltage_divider/rc_lowpass/rc_highpass/rlc_series/common_emitter/opamp_inverting/opamp_noninverting/rectifier_bridge/led_driver"
+  - name: "params"
+    type: "string"
+    description: "buildCircuit 模板参数覆盖，JSON 对象字符串，如 {\"r1\": 20000, \"vcc\": 9}；可用参数见 listTemplates"
+  - name: "netlist"
+    type: "string"
+    description: "buildCircuit 直接提供 SPICE 网表文本（与 template 二选一）"
+  - name: "circuitName"
+    type: "string"
+    description: "buildCircuit 电路名（生成 <circuitName>.cir；勿用 name，会与框架参数冲突）"
+  - name: "sample"
+    type: "string"
+    description: "openSample 官方示例名（别名如 power_supply/rectifier_regulator/lowpass_filter，或 listSamples 中的相对路径名）"
+  - name: "analysisType"
+    type: "string"
+    description: "runAnalysis 分析类型：auto=自动判断（读网表判激励，推荐）；dc=直流工作点；ac=频率扫描；single=单频 AC"
+    enum: ["auto", "dc", "ac", "single"]
+    default: "auto"
+  - name: "saveName"
+    type: "string"
+    description: "buildCircuit 成功后另存为 .ms14 的名称"
+  - name: "componentName"
+    type: "string"
+    description: "元件名（getValue/setValue/listSections/replaceComponent 用）"
+  - name: "sectionName"
+    type: "string"
+    description: "元件 section 名（replaceComponent 用，可空）"
+  - name: "value"
+    type: "number"
+    description: "setValue 的元件值（欧姆/法拉/亨利）"
+  - name: "sourceDatabase"
+    type: "number"
+    description: "replaceComponent 来源库：0=主数据库 1=企业库 2=用户库（默认 0）"
+    default: 0
+  - name: "sourceGroup"
+    type: "string"
+    description: "replaceComponent 来源组（如 Basic）"
+  - name: "sourceFamily"
+    type: "string"
+    description: "replaceComponent 来源族（如 RESISTOR）"
+  - name: "sourceName"
+    type: "string"
+    description: "replaceComponent 目标元件型号名"
+  - name: "modelName"
+    type: "string"
+    description: "replaceComponent 模型名（可空）"
+  - name: "filterType"
+    type: "string"
+    description: "listComponents 过滤：all/rlc/resistor/capacitor/inductor"
+    enum: ["all", "rlc", "resistor", "capacitor", "inductor"]
+    default: "all"
+  - name: "outputType"
+    type: "string"
+    description: "listOutputs 过滤：all/voltage/current/power/digital"
+    enum: ["all", "voltage", "current", "power", "digital"]
+    default: "all"
+  - name: "inputType"
+    type: "string"
+    description: "listInputs 过滤：all/voltage/current/power/digital"
+    enum: ["all", "voltage", "current", "power", "digital"]
+    default: "all"
+  - name: "outputName"
+    type: "string"
+    description: "测量点名，如 V(2)、I(V1)（setOutputRequest/readOutput 用）"
+  - name: "outputNames"
+    type: "string"
+    description: "分析类 action 的输出名：单个名或 JSON 数组字符串，如 [\"V(2)\",\"I(V1)\"]"
+  - name: "sampleRate"
+    type: "number"
+    description: "setOutputRequest 采样率（Hz，默认 1000）"
+    default: 1000
+  - name: "numSamples"
+    type: "number"
+    description: "setOutputRequest 采样点数（默认 1000）"
+    default: 1000
+  - name: "repeat"
+    type: "boolean"
+    description: "setOutputRequest 数据循环填充（默认 true）"
+    default: true
+  - name: "seconds"
+    type: "number"
+    description: "runSimulation 交互仿真时长（秒，默认 1）"
+    default: 1
+  - name: "stopAfter"
+    type: "boolean"
+    description: "measureOutput 完成后是否停止仿真（默认 false：留在 paused 态，示波器波形定格可见）"
+    default: false
+  - name: "startFrequency"
+    type: "number"
+    description: "acSweep 起始频率（Hz）"
+  - name: "stopFrequency"
+    type: "number"
+    description: "acSweep 终止频率（Hz）"
+  - name: "numPoints"
+    type: "number"
+    description: "acSweep 每单位频率点数（默认 100）"
+    default: 100
+  - name: "sweepType"
+    type: "string"
+    description: "acSweep 扫描方式：decade/octave/linear"
+    enum: ["decade", "octave", "linear"]
+    default: "decade"
+  - name: "frequency"
+    type: "number"
+    description: "acSingleFrequency 分析频率（Hz）"
+  - name: "imageFormat"
+    type: "string"
+    description: "exportImage 图片格式：png/jpg/bmp"
+    enum: ["png", "jpg", "bmp"]
+    default: "png"
+  - name: "fileName"
+    type: "string"
+    description: "导出文件名（exportImage/reportNetlist/reportBom；相对路径落在 outputs/multisim）"
+  - name: "format"
+    type: "string"
+    description: "报告格式：text/csv"
+    enum: ["text", "csv"]
+    default: "text"
+  - name: "probes"
+    type: "boolean"
+    description: "reportNetlist 是否包含探针（默认 false）"
+    default: false
+  - name: "maxPoints"
+    type: "number"
+    description: "readOutput/acSweep 返回数据点上限（超出自动下采样，默认 2000）"
+    default: 2000
+  - name: "commandFile"
+    type: "string"
+    description: "doCommandLine 的 Multisim 命令文件路径"
+  - name: "logFile"
+    type: "string"
+    description: "doCommandLine 的日志文件路径（可空）"

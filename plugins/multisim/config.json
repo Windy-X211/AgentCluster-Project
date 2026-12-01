@@ -1,0 +1,8 @@
+{
+  "auto_launch": true,
+  "output_dir": "outputs/multisim",
+  "connect_timeout": 240,
+  "call_timeout": 90,
+  "max_points": 2000,
+  "idle_timeout": 900
+}

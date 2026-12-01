@@ -1,0 +1,28 @@
+version: "1.0.0"
+type: "plugin"
+name: "solidworks"
+label:
+  zh_Hans: "SolidWorks 建模"
+  en_US: "SolidWorks 3D Modeling"
+author: "q737843-source"
+description:
+  zh_Hans: |
+    连接本机 SolidWorks 进行实时 3D 建模。通过官方 COM API 驱动 SolidWorks：
+    未运行时自动启动并新建文档，建模过程在 SolidWorks 界面实时可见，用户可随时查看与操作。
+    支持零件建模（草图：直线/圆/矩形/多边形/圆弧/中心线；特征：拉伸/旋转凸台与切除、
+    圆角、倒角、打孔、抽壳、镜像、线性/圆周阵列）、装配体（插入零件、九种配合）、
+    工程图（第一/第三角投影三视图、自动尺寸标注），以及保存导出
+    （SLDPRT/SLDASM/SLDDRW/STEP/STL/IGES/Parasolid）、测量（包围盒/质量/体积）与特征树查询。
+    所有长度单位毫米、角度单位度；建模命令会自动检测并连接（或启动）SolidWorks，无需手动连接。
+  en_US: |
+    Real-time 3D modeling via local SolidWorks through its official COM API.
+    Auto-launches SolidWorks when not running; the modeling process is visible
+    in the SolidWorks UI and the user can inspect it at any time. Supports
+    part modeling (sketches and features incl. extrude/revolve/fillet/chamfer/
+    hole/shell/mirror/pattern), assemblies (insert components and mates) and
+    drawings (first/third-angle views with auto dimensions), plus save/export
+    (STEP/STL/IGES/Parasolid), measurement and feature tree queries. All lengths
+    in millimeters and angles in degrees.
+version_code: 1
+icon: "🧊"
+tags: ["solidworks", "cad", "3d-modeling", "part", "assembly", "drawing", "parametric"]

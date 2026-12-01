@@ -186,8 +186,13 @@ async def _run_async(task: str, interface: dict, model: str, max_rounds: int = M
             return {"ok": False, "error": "搜索子智能体未返回有效响应"}
 
         tool_calls = assistant.get("tool_calls") or []
-        # 回灌精简版 assistant 消息（去掉 reasoning_content 等上游私有字段）
+        # 回灌精简版 assistant 消息。思考链暂存内部 reasoning 键（来自上游 reasoning_content/
+        # reasoning 字段），发送前由 llm.chat 的 _restore_reasoning_content 按协议统一映射/剥除
+        # —— GLM / DeepSeek V4 思考模式要求带 tool_calls 的 assistant 必须回传，缺了直接 400
         assistant_msg: dict = {"role": "assistant", "content": assistant.get("content") or ""}
+        _rc = assistant.get("reasoning_content") or assistant.get("reasoning")
+        if _rc:
+            assistant_msg["reasoning"] = _rc
         if tool_calls:
             assistant_msg["tool_calls"] = tool_calls
         messages.append(assistant_msg)

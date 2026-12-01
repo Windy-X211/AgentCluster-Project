@@ -806,13 +806,13 @@ def _history_llm_entry(m, mode: str, speaker_names: dict, self_agent_id=None) ->
             if content and not is_self:
                 content = f"[{name}] {content}"
     entry = {"role": _m_role, "content": content}
-    # 思考内容随历史回灌：thinking 模式上游要求把上一轮 assistant 的 reasoning 原样带回，
-    # 落库字段为内部 `reasoning`（兼容旧数据的 `reasoning_content`）；发往上游前由
-    # llm 层按协议映射成对应字段名并剥离内部键。
+    # 思考内容随历史回灌：thinking 模式上游（GLM 等）要求把上一轮 assistant 的 reasoning
+    # 原样带回，否则带 tool_calls 的历史会触发 HTTP 400。落库字段为内部 `reasoning`
+    # （兼容旧数据的 `reasoning_content`）；发往上游前由 llm 层按协议映射成对应字段名并剥离内部键。
     if _m_role == "assistant":
         _reasoning = m.get("reasoning") or m.get("reasoning_content")
         if _reasoning and str(_reasoning).strip():
-            entry["reasoning"] = str(_reasoning)
+            entry["reasoning"] = _truncate_history_content(str(_reasoning))
     if m.get("tool_calls"): entry["tool_calls"] = m["tool_calls"]
     if m.get("tool_call_id"): entry["tool_call_id"] = m["tool_call_id"]
     return entry

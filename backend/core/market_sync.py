@@ -229,6 +229,12 @@ def _download_worker(cand_url: str, dest: Path, timeout: float,
     try:
         req = Request(cand_url, headers={"User-Agent": _USER_AGENT})
         with urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", None) or getattr(resp, "code", 0)
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if status and status != 200:
+                raise RuntimeError(f"HTTP {status}（Content-Type: {ctype or '未知'}）")
+            if ctype and ("html" in ctype or "json" in ctype or "text" in ctype):
+                raise RuntimeError(f"非 zip 内容（Content-Type: {ctype}，疑似错误页）")
             total = 0
             try:
                 total = int(resp.headers.get("Content-Length") or 0)
@@ -256,6 +262,19 @@ def _download_worker(cand_url: str, dest: Path, timeout: float,
         size = dest.stat().st_size
         if size <= 0:
             raise RuntimeError("下载内容为空")
+        # zip 魔数校验：PK\x03\x04。GitHub 502 会返回 HTML 错误页，没这步会被当 zip 存下来
+        with open(dest, "rb") as fh:
+            magic = fh.read(4)
+        if magic[:2] != b"PK" or magic[2:4] not in (b"\x03\x04", b"\x05\x06", b"\x07\x08"):
+            snippet = b""
+            try:
+                with open(dest, "rb") as fh:
+                    snippet = fh.read(200)
+            except OSError:
+                pass
+            raise RuntimeError(
+                f"下载内容不是 zip（魔数 {magic!r}，前 200 字节 {snippet!r}）"
+            )
         return {"url": cand_url, "mirror": _host_of(cand_url), "size": size,
                 "total": total or size}
     except Exception:
@@ -879,7 +898,17 @@ def ensure_item_local(kind: str, item_id: str, *,
         return True
 
     zip_to_use = _get_cached_archive(archive, revision) or _download_archive()
-    if _extract_into_workspace(zip_to_use):
+    try:
+        ok = _extract_into_workspace(zip_to_use)
+    except Exception:
+        # 缓存里是坏 zip（如之前 502 时误存的 HTML 错误页）→ 删掉重下
+        try:
+            zip_to_use.unlink()
+        except OSError:
+            pass
+        zip_to_use = _download_archive()
+        ok = _extract_into_workspace(zip_to_use)
+    if ok:
         return target
 
     # 缓存里没有目标目录：说明该 zip 是索引更新前的旧快照 → 删掉重下一次

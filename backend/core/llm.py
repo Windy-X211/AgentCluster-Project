@@ -482,6 +482,44 @@ def _drop_dangling_tool_calls(assistant_msg: dict, dangling_ids: set[str]) -> No
         assistant_msg.pop("tool_calls", None)
 
 
+def _restore_reasoning_content(payload: dict, model: str, interface_url: str = "") -> None:
+    """按协议处理 assistant 消息中的内部 reasoning（思考链）字段。
+
+    背景：思考模式上游要求 assistant 历史消息把 reasoning_content 传回 API，否则
+    HTTP 400 "The `reasoning_content` in the thinking mode must be passed back to the API"。
+    已实测该约束适用于：
+      - GLM（智谱）：带 tool_calls 的 assistant 必须回传（GLM 默认开启思考）
+      - DeepSeek V4（deepseek-v4-*）：思考模式强制回传（2026-11-23 真机 400 实锤，与旧版
+        deepseek-reasoner "禁止回传思考链" 的立场相反）。真机二分确认的精确触发条件：
+        请求以「缺 reasoning_content 的 assistant 消息」结尾时必 400（tools 存在时），
+        中间历史的 tool_calls assistant 缺失不触发；回传空串 "" 即可通过。
+
+    内部存储键名固定为 reasoning（agent_runtime 落库/运行中追加均用此名）：
+      - DeepSeek V4：有思考链 → 映射回传；缺失 → 补 reasoning_content=""（真机实测兼容）
+      - GLM：有思考链 → 映射回传；缺失不补（GLM 对空串的接受度未实测，保持保守）
+      - 其他上游（旧版 DeepSeek 官方要求不回传思考链）→ 剥除该非标字段
+
+    注意：payload["messages"] 与调用方的运行时 messages 是同一批 dict，本函数原地转换
+    reasoning → reasoning_content 是幂等的（键名已转换，后续轮次直接保留）。
+    """
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return
+    from core.reasoning_detector import detect_protocol
+    protocol = detect_protocol(interface_url) if interface_url else "openai-chat"
+    _m = (model or "").lower()
+    is_glm = protocol == "glm" or "glm" in _m
+    is_dsv4 = "deepseek" in _m and ("v4" in _m or "thinking" in _m or "reason" in _m)
+    for m in messages:
+        if not isinstance(m, dict) or m.get("role") != "assistant":
+            continue
+        r = m.pop("reasoning", None)
+        if is_dsv4:
+            m["reasoning_content"] = str(r) if r else ""
+        elif is_glm and r:
+            m["reasoning_content"] = str(r)
+
+
 def _sanitize_payload(payload: dict) -> None:
     """原地清洗 payload，修正对国产模型（glm/sensenova 等）常见的不兼容字段。
 
@@ -804,6 +842,9 @@ async def chat(interface: dict, model: str, messages: list, stream: bool = False
 
     # —— payload 兼容性清洗：修正对国产模型（glm/sensenova 等）常见的不兼容字段 ——
     _sanitize_payload(payload)
+
+    # —— 思考链回传：GLM 思考模式要求 assistant 历史带 reasoning_content，其他上游剥除 ——
+    _restore_reasoning_content(payload, model, interface.get("url", ""))
 
     # 工具白名单 + schema 索引（便于实时校验工具名 + 参数 / 伪协议块解析）
     known_tool_names: set[str] = set()
