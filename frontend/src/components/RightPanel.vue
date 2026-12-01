@@ -5923,63 +5923,6 @@ onBeforeUnmount(() => {
 }
 @keyframes attPulse { 0%, 100% { opacity: .4; } 50% { opacity: 1; } }
 
-/* ============ 消息气泡里的附件（文件卡片 + 图片缩略图） ============ */
-.chat-attach {
-  display: inline-flex; align-items: center; gap: 8px;
-  padding: 6px 10px; margin: 4px 2px;
-  background: rgba(var(--accent-rgb), 0.08);
-  border: 1px solid rgba(var(--accent-rgb), 0.3);
-  border-radius: 8px;
-  cursor: pointer;
-  user-select: none;
-  transition: background .12s, border-color .12s, transform .08s;
-  vertical-align: middle;
-}
-.chat-attach:hover {
-  background: rgba(var(--accent-rgb), 0.15);
-  border-color: rgba(var(--accent-rgb), 0.55);
-  transform: translateY(-1px);
-}
-.chat-attach:active { transform: translateY(0); }
-.chat-attach .chat-att-icon {
-  flex-shrink: 0; font-size: 20px; line-height: 1;
-  width: 32px; height: 32px; border-radius: 6px;
-  background: rgba(var(--accent-rgb), 0.12);
-  display: flex; align-items: center; justify-content: center;
-}
-.chat-attach .chat-att-info {
-  display: flex; flex-direction: column; gap: 1px; min-width: 0;
-}
-.chat-attach .chat-att-name {
-  font-size: calc(12px * var(--font-scale));
-  max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  color: var(--green-ink);
-}
-.chat-attach .chat-att-size {
-  font-size: calc(10px * var(--font-scale)); opacity: .6;
-}
-
-.chat-img-wrap {
-  display: inline-block; cursor: zoom-in; margin: 4px 2px;
-  border-radius: 8px; overflow: hidden;
-  background: rgba(var(--shadow-rgb), 0.1);
-  vertical-align: middle;
-  user-select: none;
-  transition: transform .1s, box-shadow .1s;
-  line-height: 0;
-}
-.chat-img-wrap:hover {
-  transform: scale(1.02);
-  box-shadow: 0 4px 12px rgba(0,0,0,0.15);
-}
-.chat-img-wrap .chat-att-img {
-  max-width: 120px; max-height: 90px; object-fit: cover;
-  display: block;
-  border-radius: 8px;
-}
-@media (max-width: 700px) {
-  .chat-img-wrap .chat-att-img { max-width: 80px; max-height: 64px; }
-}
 
 .row1 { display: flex; gap: 6px; align-items: center; }
 .conv-name-title { max-width: 300px; min-width: 0; font-size: calc(11px * var(--font-scale)); font-weight: 400; opacity: .75; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -6473,6 +6416,63 @@ onBeforeUnmount(() => {
 
 /* —— 泡泡内 Markdown（v-html 注入的元素无法被 scoped 命中，必须用全局样式）—— */
 .bubble.markdown { white-space: normal; word-break: break-word; overflow-wrap: anywhere; line-height: 1.6; }
+
+/* ============ 消息气泡里的附件（文件卡片 + 图片缩略图，v-html 注入需全局样式） ============ */
+.chat-attach {
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 6px 10px; margin: 4px 2px;
+  background: rgba(var(--accent-rgb), 0.08);
+  border: 1px solid rgba(var(--accent-rgb), 0.3);
+  border-radius: 8px;
+  cursor: pointer;
+  user-select: none;
+  transition: background .12s, border-color .12s, transform .08s;
+  vertical-align: middle;
+}
+.chat-attach:hover {
+  background: rgba(var(--accent-rgb), 0.15);
+  border-color: rgba(var(--accent-rgb), 0.55);
+  transform: translateY(-1px);
+}
+.chat-attach:active { transform: translateY(0); }
+.chat-attach .chat-att-icon {
+  flex-shrink: 0; font-size: 20px; line-height: 1;
+  width: 32px; height: 32px; border-radius: 6px;
+  background: rgba(var(--accent-rgb), 0.12);
+  display: flex; align-items: center; justify-content: center;
+}
+.chat-attach .chat-att-info {
+  display: flex; flex-direction: column; gap: 1px; min-width: 0;
+}
+.chat-attach .chat-att-name {
+  font-size: calc(12px * var(--font-scale));
+  max-width: 320px; word-break: break-all; overflow-wrap: anywhere;
+  color: var(--green-ink);
+}
+.chat-attach .chat-att-size {
+  font-size: calc(10px * var(--font-scale)); opacity: .6;
+}
+.chat-img-wrap {
+  display: inline-block; cursor: zoom-in; margin: 4px 2px;
+  border-radius: 8px; overflow: hidden;
+  background: rgba(var(--shadow-rgb), 0.1);
+  vertical-align: middle;
+  user-select: none;
+  transition: transform .1s, box-shadow .1s;
+  line-height: 0;
+}
+.chat-img-wrap:hover {
+  transform: scale(1.02);
+  box-shadow: 0 4px 12px rgba(0,0,0,0.15);
+}
+.chat-img-wrap .chat-att-img {
+  max-width: 120px; max-height: 90px; object-fit: cover;
+  display: block;
+  border-radius: 8px;
+}
+@media (max-width: 700px) {
+  .chat-img-wrap .chat-att-img { max-width: 80px; max-height: 64px; }
+}
 .bubble.markdown > :first-child { margin-top: 0 !important; }
 .bubble.markdown > :last-child { margin-bottom: 0 !important; }
 /* ChatBody 的 Markdown 段包裹层：保持与原「直接子元素」一致的间距表现 */

@@ -589,7 +589,7 @@ function _postChatAttachments(html: string): string {
   out = out.replace(/<a\b([^>]*)href="(\/file-viewer\?[^"]+)"([^>]*)>([^<]*)<\/a>/gi,
     (_m, preAttrs, href, postAttrs, inner) => {
       const q = href.split('?')[1] || ''
-      const params = new URLSearchParams(q)
+      const params = new URLSearchParams(q.replace(/&amp;/g, '&'))
       const path = params.get('path') || ''
       const name = params.get('name') || ''
       const sizeStr = params.get('size') || ''
